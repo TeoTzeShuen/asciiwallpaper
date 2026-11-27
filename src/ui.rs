@@ -78,6 +78,8 @@ struct Ui {
     requests: Vec<Request>,
     /// Set on WM_DISPLAYCHANGE / WM_SETTINGCHANGE so the main loop re-checks monitors and work areas.
     display_changed: bool,
+    /// Set when the settings window closes so the main loop can trim its working set.
+    settings_closed: bool,
     power_notify: HPOWERNOTIFY,
     wts_registered: bool,
     display_off: bool,
@@ -159,6 +161,11 @@ pub fn take_requests() -> Vec<Request> {
 /// True if a display or work-area change message arrived since the last call.
 pub fn take_display_changed() -> bool {
     ui(|u| std::mem::take(&mut u.display_changed))
+}
+
+/// True if the settings window was closed since the last call.
+pub fn take_settings_closed() -> bool {
+    ui(|u| std::mem::take(&mut u.settings_closed))
 }
 
 /// True while the display is off or the user session is locked.
@@ -585,6 +592,7 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_DESTROY => {
                 let (font, swatch) = ui(|u| {
                     u.settings = HWND::default();
+                    u.settings_closed = true;
                     (std::mem::take(&mut u.font), std::mem::take(&mut u.swatch))
                 });
                 let _ = DeleteObject(font.into());

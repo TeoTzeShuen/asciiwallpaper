@@ -48,32 +48,42 @@ struct Fitted {
 }
 
 pub struct Photo {
+    path: PathBuf,
+    /// Cropped subject dimensions.
     w: u32,
     h: u32,
-    rgb: Vec<u8>,
+    /// Subject crop box `(x0, y0, x1, y1)` inside the decoded image of width `src_w`.
+    crop_rect: (u32, u32, u32, u32),
+    src_w: u32,
+    /// Full-resolution decoded RGBA pixels, kept only until the first `fit`, then freed.
+    /// Re-decoded from `path` in the rare case a new grid size later needs a fit.
+    rgba: RefCell<Option<Vec<u8>>>,
     look: PhotoLook,
     /// One fitted copy per grid size in use (one per monitor size at most).
     fitted: RefCell<Vec<Fitted>>,
 }
 
 impl Photo {
-    /// Load photo `name` from `dir` (the first one there if `name` is empty) and crop it to
-    /// its subject. `look` sets placement, darkness threshold and motion.
+    /// Load photo `name` from `dir` (the first one there if `name` is empty) and find its
+    /// subject crop box. `look` sets placement, darkness threshold and motion.
     pub fn load(dir: &Path, name: &str, look: PhotoLook) -> Result<Photo, String> {
         let name = match name {
             "" => list(dir).into_iter().next().ok_or(format!("no photos in {}", dir.display()))?,
             n => n.to_string(),
         };
         let path = dir.join(&name);
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (w, h, rgb) = unsafe { decode(&bytes) }.map_err(|e| format!("{}: {e}", path.display()))?;
-        let (x0, y0, x1, y1) = crop(w, h, &rgb);
-        let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3) as usize);
-        for y in y0..y1 {
-            let row = (y * w * 3) as usize;
-            out.extend_from_slice(&rgb[row + (x0 * 3) as usize..row + (x1 * 3) as usize]);
-        }
-        Ok(Photo { w: x1 - x0, h: y1 - y0, rgb: out, look, fitted: RefCell::new(Vec::new()) })
+        let (src_w, src_h, rgba) = decode_path(&path)?;
+        let crop_rect @ (x0, y0, x1, y1) = crop(src_w, src_h, &rgba);
+        Ok(Photo {
+            path,
+            w: x1 - x0,
+            h: y1 - y0,
+            crop_rect,
+            src_w,
+            rgba: RefCell::new(Some(rgba)),
+            look,
+            fitted: RefCell::new(Vec::new()),
+        })
     }
 
     /// Draw centred where `look` says. `cell` is the cell size in pixels, `t` seconds,
@@ -174,30 +184,46 @@ impl Photo {
     }
 
     /// Box-filter the photo down (or up) to `w` x `h` texels, blacking out pixels under the
-    /// darkness threshold and dimming the foliage.
+    /// darkness threshold and dimming the foliage. Frees the full-resolution pixels afterwards.
     fn fit(&self, w: u32, h: u32) -> Fitted {
+        let rgba = match self.rgba.borrow_mut().take() {
+            Some(buf) => Some((self.src_w, self.crop_rect, buf)),
+            None => match decode_path(&self.path) {
+                Ok((sw, sh, buf)) => Some((sw, crop(sw, sh, &buf), buf)),
+                Err(e) => {
+                    crate::log!("photo: {e}");
+                    None
+                }
+            },
+        };
         let dark = self.look.dark / 100.0;
         let mut px = Vec::with_capacity((w * h) as usize);
-        for ty in 0..h {
-            let (sy0, sy1) = (ty * self.h / h, ((ty + 1) * self.h / h).max(ty * self.h / h + 1).min(self.h));
-            for tx in 0..w {
-                let (sx0, sx1) = (tx * self.w / w, ((tx + 1) * self.w / w).max(tx * self.w / w + 1).min(self.w));
-                let mut sum = [0.0f32; 3];
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
-                        let p = ((sy * self.w + sx) * 3) as usize;
-                        let rgb = [self.rgb[p], self.rgb[p + 1], self.rgb[p + 2]].map(|v| v as f32 / 255.0);
-                        let lum = 0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2];
-                        let lit = if dark > 0.0 { ((lum - dark) / DARK_FADE).clamp(0.0, 1.0) } else { 1.0 };
-                        let keep = lit * (FOLIAGE + (1.0 - FOLIAGE) * subject(rgb[0]));
-                        for j in 0..3 {
-                            sum[j] += rgb[j] * keep;
+        if let Some((src_w, (x0, y0, x1, y1), rgba)) = rgba {
+            let (cw, ch) = (x1 - x0, y1 - y0);
+            for ty in 0..h {
+                let (sy0, sy1) = (ty * ch / h, ((ty + 1) * ch / h).max(ty * ch / h + 1).min(ch));
+                for tx in 0..w {
+                    let (sx0, sx1) = (tx * cw / w, ((tx + 1) * cw / w).max(tx * cw / w + 1).min(cw));
+                    let mut sum = [0.0f32; 3];
+                    for sy in sy0..sy1 {
+                        let row = ((y0 + sy) * src_w) as usize;
+                        for sx in sx0..sx1 {
+                            let p = (row + (x0 + sx) as usize) * 4;
+                            let rgb = [rgba[p], rgba[p + 1], rgba[p + 2]].map(|v| v as f32 / 255.0);
+                            let lum = 0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2];
+                            let lit = if dark > 0.0 { ((lum - dark) / DARK_FADE).clamp(0.0, 1.0) } else { 1.0 };
+                            let keep = lit * (FOLIAGE + (1.0 - FOLIAGE) * subject(rgb[0]));
+                            for j in 0..3 {
+                                sum[j] += rgb[j] * keep;
+                            }
                         }
                     }
+                    let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+                    px.push(sum.map(|v| v / n));
                 }
-                let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
-                px.push(sum.map(|v| v / n));
             }
+        } else {
+            px.resize((w * h) as usize, [0.0; 3]);
         }
         let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
         let col_x = (0..w)
@@ -270,12 +296,12 @@ fn subject(red: f32) -> f32 {
     m * m * (3.0 - 2.0 * m)
 }
 
-/// Box around the subject (x0, y0, x1, y1), or the whole image if none is found.
-fn crop(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, u32, u32) {
+/// Box around the subject (x0, y0, x1, y1) in an 8-bit RGBA buffer, or the whole image if none is found.
+fn crop(w: u32, h: u32, rgba: &[u8]) -> (u32, u32, u32, u32) {
     let (mut cols, mut rows) = (vec![0u32; w as usize], vec![0u32; h as usize]);
     for y in 0..h as usize {
         for x in 0..w as usize {
-            if subject(rgb[(y * w as usize + x) * 3] as f32 / 255.0) > 0.5 {
+            if subject(rgba[(y * w as usize + x) * 4] as f32 / 255.0) > 0.5 {
                 cols[x] += 1;
                 rows[y] += 1;
             }
@@ -294,7 +320,13 @@ fn crop(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, u32, u32) {
     }
 }
 
-/// Decode an image to 8-bit RGB with WIC. Transparent parts (cut-out photos) come out black.
+fn decode_path(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    unsafe { decode(&bytes) }.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Decode an image to premultiplied 8-bit RGBA with WIC (one exact-size allocation).
+/// Transparent parts (cut-out photos) come out black.
 unsafe fn decode(bytes: &[u8]) -> windows::core::Result<(u32, u32, Vec<u8>)> {
     unsafe {
         // Harmless if COM is already initialised on this thread.
@@ -308,9 +340,9 @@ unsafe fn decode(bytes: &[u8]) -> windows::core::Result<(u32, u32, Vec<u8>)> {
         conv.Initialize(&frame, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let (mut w, mut h) = (0, 0);
         conv.GetSize(&mut w, &mut h)?;
-        // Premultiplied alpha: colour already scaled by opacity, so dropping alpha leaves black.
+        // Premultiplied alpha: colour already scaled by opacity, so ignoring alpha leaves black.
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut rgba)?;
-        Ok((w, h, rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()))
+        Ok((w, h, rgba))
     }
 }

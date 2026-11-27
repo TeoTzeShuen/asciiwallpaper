@@ -232,7 +232,7 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
         let start = Instant::now();
         let mut next_frame = start;
 
-        let mut first_frame = true;
+        let mut trim_ws = true;
         let mut last_sec = u16::MAX;
         let mut paused = false;
         let mut dormant = ui::dormant();
@@ -276,11 +276,15 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                             rects.clear();
                             check_layout = true;
                             dirty = true;
+                            trim_ws = true;
                             last_sec = u16::MAX;
                             next_frame = Instant::now();
                         }
                     }
                 }
+            }
+            if ui::take_settings_closed() {
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             }
             if ui::take_display_changed() {
                 check_layout = true;
@@ -363,10 +367,10 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                     }
                     s.text_dirty = false;
                 }
-                if first_frame {
-                    // Startup (driver init, shader compile) touched far more pages than the
+                if trim_ws {
+                    // Startup (driver init, shader compile) and Apply touch far more pages than the
                     // steady state needs; hand them back. Only the few hot pages fault back in.
-                    first_frame = false;
+                    trim_ws = false;
                     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 }
                 dirty = false;
@@ -584,7 +588,7 @@ unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HW
         }
         let view = render::View::new(gpu, hwnd, w as u32, h as u32)?;
         let cells = render::Cells::new(view.cols, view.rows);
-        let text = render::Cells::new(view.text_cols, view.text_rows);
+        let text = render::Cells::new_text(view.text_cols, view.text_rows);
         let usable_rows = (h - taskbar_overlap(parent, rc)) / gpu.text_cell.1 as i32;
         Ok(Screen { hwnd, view, cells, text, text_gen: None, text_dirty: true, usable_rows })
     }

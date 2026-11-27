@@ -85,6 +85,12 @@ impl Cells {
         Cells { cols, rows, fg: vec![[0, 0, 0, b' ']; n], bg: vec![[0; 4]; n], bg_dirty: true, bg_tag: 0 }
     }
 
+    /// Grid for the text layer: no unused background buffer.
+    pub fn new_text(cols: u32, rows: u32) -> Self {
+        let n = (cols * rows) as usize;
+        Cells { cols, rows, fg: vec![[0, 0, 0, b' ']; n], bg: Vec::new(), bg_dirty: false, bg_tag: 0 }
+    }
+
     pub fn fill(&mut self, ch: u8, fg: Rgb, bg: Rgb) {
         self.fg.fill(cell(fg, ch));
         // Tag matches Photo::draw's solid-background tag, so unchanged backgrounds skip upload.
