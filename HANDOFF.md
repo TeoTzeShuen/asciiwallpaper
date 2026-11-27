@@ -34,12 +34,21 @@ side is in good shape and was just through a profiled performance pass.
   - Shaders precompiled by build.rs with fxc.exe (cell sizes in a constant buffer); no
     d3dcompiler_47.dll at runtime; COM initialised only when a picker opens.
 - Nothing uncommitted. Not synced: `target/` (rebuild with cargo).
+- Published as a public GitHub repo on 2026-11-28 (remote `origin`, branch `main`).
 
 ## Open / next
-1. Photo lookup-table experiment (agreed, not started): replace the per-cell `powf(0.7)` in
-   `Photo::draw` with (a) a plain table (tried: 0.013% glyph and 0.49% colour diffs, savings never
-   measured) and (b) an exact variant: glyph from 8 precomputed brightness thresholds, colour from
-   an interpolated table. Measure colour diff size and the savings on photo scenarios.
+1. Step 9, photo lookup-table experiment (agreed with the owner, not started; ~30-40 min, do it
+   directly rather than delegate). The per-cell `powf(0.7)` (+ `round`) in `Photo::draw` is the
+   main remaining per-cell cost after step 2. Try two variants against the current code:
+   (a) a plain table: a 4096-entry one was tried in step 2 and gave 24 glyph diffs (0.013%) and
+   879 colour diffs (0.49%) on a 600x300 frame; the size of the colour diffs and the savings were
+   never measured; (b) an exact variant: glyph from 8 precomputed brightness thresholds
+   (k rounds to one of 9 ramp steps, so invert the curve at the 8 midpoints), colour gain from a
+   linearly interpolated table. Report: % of cells whose glyph/colour differs and the max colour
+   difference (temporary test, not committed), and Mcycles/s on photo-owner and photo-0.05 with
+   3+ interleaved runs per build (single runs are bimodal, see below). Estimate before measuring:
+   a few % at glyph 0.25, maybe 10-20% at 0.05. Keep it only if it saves and is exact or the owner
+   accepts the diff.
 2. Owner's call: should the big-digit clock follow Text size or keep following Glyph size?
 3. More design work (owner drives): scenes, colours, sphere light angle; photo look constants at
    the top of `src/photo.rs`.
@@ -79,4 +88,5 @@ side is in good shape and was just through a profiled performance pass.
 - `src/scene.rs`: clock, sphere (surface table), usage overlay. `src/photo.rs`: photo scene.
 - `src/anim.rs`: frame files and ANSI parsing. `src/config.rs`: settings, flags, autostart.
 - `src/ui.rs`: tray, settings window, display/lock notifications. `src/data.rs`: WinHTTP fetch.
-- `build.rs`: manifest + shader compile. `README.md`: user-facing docs for every flag.
+- `build.rs`: manifest + shader compile. `README.md`: project goal, features, benchmark table
+  (update it when costs change) and docs for every flag.
