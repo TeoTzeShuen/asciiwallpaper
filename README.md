@@ -98,7 +98,7 @@ Only one instance runs at a time; a second launch opens the running copy's setti
 | *(none)* or `--scene clock` | Big-digit `HH:MM:SS` clock. Redraws once a second. |
 | `--scene sphere` | A shaded ASCII sphere spinning on a tilted axis, with a soft glow behind it. Redraws at `--fps`. |
 | `--scene photo` | A photo from the photo folder in coloured ASCII in the bottom-right corner, swaying gently with a slow wind ripple. Redraws at `--fps`, or only when needed if sway and wind are 0. |
-| `--photo NAME` | Show that photo: a file name in the photo folder (`--photo oriental-stargazer.webp`) or a path to any image. Implies `--scene photo`. |
+| `--photo NAME` | Show that photo: a file name in the photo folder (`--photo flower.png`) or a path to any image. Implies `--scene photo`. |
 | `--photo-size N` | Photo height, % of the screen height (5-100, default 56). |
 | `--photo-x N`, `--photo-y N` | Photo centre, % across the screen and % down to the taskbar (0-100, default 82 and 70). |
 | `--photo-dark N` | Darkness threshold, % brightness (0-100, default 0 = off): photo areas darker than this go blank. Use it to drop a dark background. |
@@ -113,8 +113,9 @@ sphere section in `src/scene.rs`. The photo scene's (auto-crop, placement, backg
 sway) are at the top of `src/photo.rs`.
 
 Photos are read from the photo folder: by default the nearest `refimage` folder in or above the
-program's folder (the project's `refimage/` when running from `target\release`), or any folder
-chosen in settings. Formats: bmp, gif, jpg, png, tif, webp, jxr. No rebuild is needed: add files,
+program's folder (create `refimage/` in the project to use it when running from
+`target\release`; it is git-ignored, and no photos ship with the repo), or any folder chosen in
+settings. Formats: bmp, gif, jpg, png, tif, webp, jxr. No rebuild is needed: add files,
 press Rescan in settings, pick one and Apply. Each photo is cropped automatically to its bright
 subject, and green, dark areas are dimmed, which suits flowers on foliage. Cut-out PNGs with a
 transparent background work best.
@@ -285,3 +286,7 @@ Constants (font size, clock colour, poll interval) are at the top of `src/main.r
   the next change.
 - In span mode on two side-by-side monitors, the centre of the canvas is the seam between
   them, so the clock straddles the bezel.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

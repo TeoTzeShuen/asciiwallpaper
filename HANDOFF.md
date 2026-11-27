@@ -1,6 +1,6 @@
 # Handoff: asciiwallpaper
 
-**Last updated:** 2026-11-28 on TS-Desktop (branch `main`, last commit: the handoff commit after `59e6541`)
+**Last updated:** 2026-11-28 on TS-Desktop (branch `main`, last commit: the publish commit after `885b26a`)
 
 ## Goal
 A native Windows live wallpaper (Rust + Direct3D 11, behind the desktop icons) that draws ASCII
@@ -16,7 +16,7 @@ side is in good shape and was just through a profiled performance pass.
   - Layouts span / mirror / one monitor; per-cell colours, background colour, fps 1-30; glyph size
     0.01-1 and a separate text size for the usage overlay (JSON URL, fetched every 60 s).
   - Tray icon -> settings window; Apply is live and saves `%APPDATA%\asciiwallpaper\config.json`.
-- Performance pass merged 2026-11-28 (8 commits `a1b3541..59e6541`). Measured in CPU cycles
+- Performance pass merged 2026-11-28 (8 commits `0ae974b..6e49e86`). Measured in CPU cycles
   (process CPU *time* badly under-counts this app). Baseline -> now, Mcycles/s:
   owner's photo setup 82 -> 54 (about 1.5% of a core), still photo 84 -> 1.6, sphere 0.25 55 -> 26,
   sphere 0.05 188 -> 50, photo 0.05 343 -> 195, anim 35 -> 25, clock 3.1 -> 2.3. Resident set
@@ -34,7 +34,12 @@ side is in good shape and was just through a profiled performance pass.
   - Shaders precompiled by build.rs with fxc.exe (cell sizes in a constant buffer); no
     d3dcompiler_47.dll at runtime; COM initialised only when a picker opens.
 - Nothing uncommitted. Not synced: `target/` (rebuild with cargo).
-- Published as a public GitHub repo on 2026-11-28 (remote `origin`, branch `main`).
+- Published as a public GitHub repo on 2026-11-28 (remote `origin`, branch `main`), MIT license.
+  `refimage/` (the owner's photos) is git-ignored and was stripped from all of `main`'s history
+  before publishing, so commit hashes changed; the photos stay on disk in the synced folder.
+  Local-only leftovers holding the old history (never push them): tag
+  `backup/pre-photo-removal`, `refs/original/` from filter-branch, and the Orca worktree branch
+  `teotzeshuen/perf`. Delete them once happy.
 
 ## Open / next
 1. Step 9, photo lookup-table experiment (agreed with the owner, not started; ~30-40 min, do it
