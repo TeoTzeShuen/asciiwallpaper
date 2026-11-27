@@ -8,11 +8,10 @@
 //! gives clean, evenly weighted small glyphs. Atlas slots are padded to powers of two so mip
 //! levels don't blend neighbouring glyphs. The background is sampled bilinearly, so per-cell
 //! background colours blend into smooth gradients.
-//! No vertex/index/constant buffers.
+//! Shaders are precompiled at build time; cell sizes and LODs live in one immutable constant buffer.
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -20,48 +19,20 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
 
-const SHADER: &str = r#"
-Texture2D<float4> fgtex : register(t0);
-Texture2D<float>  atlas : register(t1);
-Texture2D<float4> bgtex : register(t2);
-Texture2D<float4> tfg   : register(t3);
-SamplerState      lin   : register(s0);
+const VS_CSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso"));
+const PS_CSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps.cso"));
 
-// Coverage of glyph `g` at pixel `p` in a grid of `cell`-sized cells: the position inside the
-// cell (0..1) maps onto the glyph's full-size area in its atlas slot, read at mip level `lod`.
-float glyph(uint g, uint2 p, uint2 cell, float lod) {
-    float2 f = (float2(p % cell) + 0.5) / float2(cell);
-    float2 uv = (float2(g % 16, g / 16) * SLOT + f * GLYPH) / (SLOT * float2(16, 8));
-    return atlas.SampleLevel(lin, uv, lod);
+/// Matches `cbuffer Params : register(b0)` in `src/shader.hlsl` (48 bytes, 16-byte aligned).
+#[repr(C)]
+struct ShaderParams {
+    cell: [u32; 2],
+    tcell: [u32; 2],
+    glyph: [f32; 2],
+    slot: [f32; 2],
+    lod: f32,
+    tlod: f32,
+    _pad: [f32; 2],
 }
-
-float4 vs(uint id : SV_VertexID) : SV_Position {
-    float2 t = float2((id << 1) & 2, id & 2);
-    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-
-float4 ps(float4 pos : SV_Position) : SV_Target {
-    uint2 p = uint2(pos.xy);
-    uint2 c = p / CELL;
-    uint w, h;
-    fgtex.GetDimensions(w, h);
-    float3 col = bgtex.SampleLevel(lin, pos.xy / float2(uint2(w, h) * CELL), 0).rgb;
-    float4 cell = fgtex.Load(int3(c, 0));
-    uint g = uint(cell.a * 255.0 + 0.5);
-    if (g > 32) {
-        col = lerp(col, cell.rgb, glyph(g, p, CELL, LOD));
-    }
-
-    // Text layer on top, in its own cell size; blank cells leave the scene untouched.
-    uint2 tc = p / TCELL;
-    float4 tcell = tfg.Load(int3(tc, 0));
-    uint tg = uint(tcell.a * 255.0 + 0.5);
-    if (tg > 32) {
-        col = lerp(col, tcell.rgb, glyph(tg, p, TCELL, TLOD));
-    }
-    return float4(col, 1);
-}
-"#;
 
 pub type Rgb = [u8; 3];
 
@@ -211,24 +182,34 @@ impl Gpu {
             let ((cw, ch), lod) = cell_for(scale);
             let ((tw, th), tlod) = cell_for(text_scale);
 
-            // Shaders (constants baked into the source, so no constant buffer).
-            let src = format!(
-                "static const uint2 CELL = uint2({cw}, {ch});\n\
-                 static const uint2 TCELL = uint2({tw}, {th});\n\
-                 static const float TLOD = {tlod:.4};\n\
-                 static const float2 GLYPH = float2({gw}, {gh});\n\
-                 static const float2 SLOT = float2({sw}, {sh});\n\
-                 static const float LOD = {lod:.4};\n{SHADER}"
-            );
-            let vs_code = compile(&src, s!("vs"), s!("vs_4_0"))?;
-            let ps_code = compile(&src, s!("ps"), s!("ps_4_0"))?;
+            // Precompiled shaders plus an immutable constant buffer for cell sizes and mip LODs.
             let mut vs = None;
             let mut ps = None;
-            device.CreateVertexShader(blob_bytes(&vs_code), None, Some(&mut vs))?;
-            device.CreatePixelShader(blob_bytes(&ps_code), None, Some(&mut ps))?;
+            device.CreateVertexShader(VS_CSO, None, Some(&mut vs))?;
+            device.CreatePixelShader(PS_CSO, None, Some(&mut ps))?;
             ctx.VSSetShader(vs.as_ref(), None);
             ctx.PSSetShader(ps.as_ref(), None);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            let params = ShaderParams {
+                cell: [cw, ch],
+                tcell: [tw, th],
+                glyph: [gw as f32, gh as f32],
+                slot: [sw as f32, sh as f32],
+                lod,
+                tlod,
+                _pad: [0.0; 2],
+            };
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<ShaderParams>() as u32,
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let cb_data = D3D11_SUBRESOURCE_DATA { pSysMem: &params as *const _ as *const c_void, ..Default::default() };
+            let mut cb = None;
+            device.CreateBuffer(&cb_desc, Some(&cb_data), Some(&mut cb))?;
+            ctx.PSSetConstantBuffers(0, Some(&[cb]));
 
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -357,34 +338,6 @@ fn grid_texture(gpu: &Gpu, cols: u32, rows: u32, format: DXGI_FORMAT) -> Result<
         gpu.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
         Ok((tex, srv))
     }
-}
-
-fn compile(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code = None;
-        let mut errors = None;
-        let r = D3DCompile(
-            src.as_ptr() as *const c_void,
-            src.len(),
-            None,
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        if let Some(e) = errors {
-            crate::log!("shader: {}", String::from_utf8_lossy(blob_bytes(&e)));
-        }
-        r.map(|_| code.unwrap())
-    }
-}
-
-fn blob_bytes(b: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
 
 /// Rasterise printable ASCII (32..126) of a monospace system font into a 16x8-slot,

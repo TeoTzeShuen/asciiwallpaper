@@ -99,7 +99,6 @@ fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
 /// Create the tray icon (and register the settings window class).
 pub fn init(hinst: HINSTANCE, current: Config) -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icon = make_icon()?;
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hinst, lpszClassName: TRAY_CLASS, ..Default::default() });
         RegisterClassW(&WNDCLASSW {
@@ -607,6 +606,8 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 /// Standard open dialog for a `.txt` file, or a folder picker titled `title`.
 unsafe fn pick_path(owner: HWND, folder: bool, title: PCWSTR) -> Option<String> {
     unsafe {
+        // Initialise COM lazily only when a file/folder picker opens (harmless if already done).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         if folder {
             dlg.SetOptions(dlg.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;

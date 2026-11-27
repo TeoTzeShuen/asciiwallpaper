@@ -263,7 +263,7 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                         if live.cfg != before {
                             ui::set_current(live.cfg.clone());
                             if (live.cfg.glyph_scale, live.cfg.text_scale) != (before.glyph_scale, before.text_scale) {
-                                // New sizes: new shaders (the cell sizes are baked in).
+                                // New sizes: rebuild GPU state with the updated cell-size constant buffer.
                                 destroy_screens(&mut screens);
                                 match render::Gpu::new(font_px(), live.cfg.glyph_scale, live.cfg.text_scale) {
                                     Ok(g) => gpu = g,
