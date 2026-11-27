@@ -1,10 +1,13 @@
 //! Direct3D 11 character-grid renderer.
 //!
-//! One R8 glyph atlas (16x8 cells, ASCII 0..127) rasterised once with GDI, and per view three
-//! small grid textures: glyph (R8_UINT), text colour and background colour (RGBA8). One
-//! fullscreen triangle whose pixel shader maps pixel -> cell -> glyph -> atlas texel. The
-//! background is sampled bilinearly, so per-cell background colours blend into smooth
-//! gradients. No vertex/index/constant buffers.
+//! One R8 glyph atlas (16x8 slots, ASCII 0..127) rasterised once with GDI at the full font
+//! size, with mipmaps, and per view three small grid textures: glyph (R8_UINT), text colour
+//! and background colour (RGBA8). One fullscreen triangle whose pixel shader maps
+//! pixel -> cell -> glyph -> atlas. Glyph scaling draws the full-size atlas into smaller cells:
+//! the mip level matching the scale gives clean, evenly weighted small glyphs. Atlas slots are
+//! padded to powers of two so mip levels don't blend neighbouring glyphs. The background is
+//! sampled bilinearly, so per-cell background colours blend into smooth gradients.
+//! No vertex/index/constant buffers.
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
@@ -21,7 +24,17 @@ Texture2D<uint>   grid  : register(t0);
 Texture2D<float>  atlas : register(t1);
 Texture2D<float4> fgtex : register(t2);
 Texture2D<float4> bgtex : register(t3);
+Texture2D<uint>   tgrid : register(t4);
+Texture2D<float4> tfg   : register(t5);
 SamplerState      lin   : register(s0);
+
+// Coverage of glyph `g` at pixel `p` in a grid of `cell`-sized cells: the position inside the
+// cell (0..1) maps onto the glyph's full-size area in its atlas slot, read at mip level `lod`.
+float glyph(uint g, uint2 p, uint2 cell, float lod) {
+    float2 f = (float2(p % cell) + 0.5) / float2(cell);
+    float2 uv = (float2(g % 16, g / 16) * SLOT + f * GLYPH) / (SLOT * float2(16, 8));
+    return atlas.SampleLevel(lin, uv, lod);
+}
 
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 t = float2((id << 1) & 2, id & 2);
@@ -31,12 +44,18 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float4 ps(float4 pos : SV_Position) : SV_Target {
     uint2 p = uint2(pos.xy);
     uint2 c = p / CELL;
-    uint g = grid.Load(int3(c, 0));
-    float a = atlas.Load(int3(uint2(g % 16, g / 16) * CELL + p - c * CELL, 0));
     uint w, h;
     grid.GetDimensions(w, h);
     float3 bg = bgtex.SampleLevel(lin, pos.xy / float2(uint2(w, h) * CELL), 0).rgb;
-    return float4(lerp(bg, fgtex.Load(int3(c, 0)).rgb, a), 1);
+    float3 col = lerp(bg, fgtex.Load(int3(c, 0)).rgb, glyph(grid.Load(int3(c, 0)), p, CELL, LOD));
+
+    // Text layer on top, in its own cell size; blank cells leave the scene untouched.
+    uint2 tc = p / TCELL;
+    uint tg = tgrid.Load(int3(tc, 0));
+    if (tg > 32) {
+        col = lerp(col, tfg.Load(int3(tc, 0)).rgb, glyph(tg, p, TCELL, TLOD));
+    }
+    return float4(col, 1);
 }
 "#;
 
@@ -50,18 +69,25 @@ pub struct Cells {
     /// RGBA, alpha unused (the texture format wants 4 bytes).
     pub fg: Vec<[u8; 4]>,
     pub bg: Vec<[u8; 4]>,
+    /// Set whenever `bg` changes; the background texture is only uploaded when it is set.
+    pub bg_dirty: bool,
+    /// Who last filled `bg` (0 = nobody in particular). A scene with a static background can
+    /// skip recomputing it while the tag still matches.
+    pub bg_tag: u64,
 }
 
 impl Cells {
     pub fn new(cols: u32, rows: u32) -> Self {
         let n = (cols * rows) as usize;
-        Cells { cols, rows, ch: vec![b' '; n], fg: vec![[0; 4]; n], bg: vec![[0; 4]; n] }
+        Cells { cols, rows, ch: vec![b' '; n], fg: vec![[0; 4]; n], bg: vec![[0; 4]; n], bg_dirty: true, bg_tag: 0 }
     }
 
     pub fn fill(&mut self, ch: u8, fg: Rgb, bg: Rgb) {
         self.ch.fill(ch);
         self.fg.fill(rgba(fg));
         self.bg.fill(rgba(bg));
+        self.bg_dirty = true;
+        self.bg_tag = 0;
     }
 
     /// Set one cell's glyph and text colour; out-of-range positions are ignored.
@@ -84,25 +110,34 @@ pub struct Gpu {
     ctx: ID3D11DeviceContext,
     factory: IDXGIFactory2,
     atlas: Option<ID3D11ShaderResourceView>,
-    /// Cell size in pixels.
+    /// Scene cell size on screen in pixels (the full-size glyph times the glyph scale).
     pub cell: (u32, u32),
+    /// Text-layer cell size (the full-size glyph times the text scale).
+    pub text_cell: (u32, u32),
 }
 
 /// One window's swapchain and character grid.
 pub struct View {
     swapchain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
-    /// Glyph, text colour and background colour textures, with their views.
-    tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 3],
+    /// Scene glyph, text colour and background colour textures, then the text layer's glyph
+    /// and colour textures, with their views.
+    tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 5],
     width: u32,
     height: u32,
-    /// Grid size in cells (covers the whole window).
+    /// Scene grid size in cells (covers the whole window).
     pub cols: u32,
     pub rows: u32,
+    /// Text-layer grid size in cells.
+    pub text_cols: u32,
+    pub text_rows: u32,
 }
 
 impl Gpu {
-    pub fn new(font_px: i32) -> Result<Self> {
+    /// `font_px` is the full-size font height; `scale` and `text_scale` (0..=1) shrink the scene
+    /// and text-layer cells. Cells are at least one pixel wide, so scales below one
+    /// glyph-width-pixel behave like that minimum.
+    pub fn new(font_px: i32, scale: f32, text_scale: f32) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
@@ -124,31 +159,47 @@ impl Gpu {
             let ctx: ID3D11DeviceContext = ctx.unwrap();
             let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
 
-            // Glyph atlas.
-            let (cw, ch, pixels) = rasterise_atlas(font_px);
+            // Glyph atlas at full size, with a full mip chain generated on the GPU.
+            let (gw, gh, (sw, sh), pixels) = rasterise_atlas(font_px);
             let atlas_desc = D3D11_TEXTURE2D_DESC {
-                Width: cw * 16,
-                Height: ch * 8,
-                MipLevels: 1,
+                Width: sw * 16,
+                Height: sh * 8,
+                MipLevels: 0, // full chain
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_IMMUTABLE,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
                 ..Default::default()
             };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: pixels.as_ptr() as *const c_void,
-                SysMemPitch: cw * 16,
-                SysMemSlicePitch: 0,
-            };
             let mut atlas_tex = None;
-            device.CreateTexture2D(&atlas_desc, Some(&init), Some(&mut atlas_tex))?;
+            device.CreateTexture2D(&atlas_desc, None, Some(&mut atlas_tex))?;
+            let atlas_tex = atlas_tex.unwrap();
+            ctx.UpdateSubresource(&atlas_tex, 0, None, pixels.as_ptr() as *const c_void, sw * 16, 0);
             let mut atlas = None;
-            device.CreateShaderResourceView(&atlas_tex.unwrap(), None, Some(&mut atlas))?;
+            device.CreateShaderResourceView(&atlas_tex, None, Some(&mut atlas))?;
+            ctx.GenerateMips(atlas.as_ref().unwrap());
+
+            // Screen cells: the glyph shrunk by the scale, keeping its shape, never under 1 px wide;
+            // plus the mip level that matches that size.
+            let cell_for = |scale: f32| {
+                let scale = scale.clamp(1.0 / gw as f32, 1.0);
+                let cell = (((gw as f32 * scale).round() as u32).max(1), ((gh as f32 * scale).round() as u32).max(1));
+                (cell, (gw as f32 / cell.0 as f32).log2().max(0.0))
+            };
+            let ((cw, ch), lod) = cell_for(scale);
+            let ((tw, th), tlod) = cell_for(text_scale);
 
             // Shaders (constants baked into the source, so no constant buffer).
-            let src = format!("static const uint2 CELL = uint2({cw}, {ch});\n{SHADER}");
+            let src = format!(
+                "static const uint2 CELL = uint2({cw}, {ch});\n\
+                 static const uint2 TCELL = uint2({tw}, {th});\n\
+                 static const float TLOD = {tlod:.4};\n\
+                 static const float2 GLYPH = float2({gw}, {gh});\n\
+                 static const float2 SLOT = float2({sw}, {sh});\n\
+                 static const float LOD = {lod:.4};\n{SHADER}"
+            );
             let vs_code = compile(&src, s!("vs"), s!("vs_4_0"))?;
             let ps_code = compile(&src, s!("ps"), s!("ps_4_0"))?;
             let mut vs = None;
@@ -171,7 +222,7 @@ impl Gpu {
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
             ctx.PSSetSamplers(0, Some(&[sampler]));
 
-            Ok(Gpu { device, ctx, factory, atlas, cell: (cw, ch) })
+            Ok(Gpu { device, ctx, factory, atlas, cell: (cw, ch), text_cell: (tw, th) })
         }
     }
 }
@@ -206,26 +257,38 @@ impl View {
             gpu.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
 
             let (cols, rows) = (width.div_ceil(gpu.cell.0), height.div_ceil(gpu.cell.1));
+            let (text_cols, text_rows) = (width.div_ceil(gpu.text_cell.0), height.div_ceil(gpu.text_cell.1));
             let tex = [
                 grid_texture(gpu, cols, rows, DXGI_FORMAT_R8_UINT)?,
                 grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
                 grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+                grid_texture(gpu, text_cols, text_rows, DXGI_FORMAT_R8_UINT)?,
+                grid_texture(gpu, text_cols, text_rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
             ];
 
-            Ok(View { swapchain, rtv, tex, width, height, cols, rows })
+            Ok(View { swapchain, rtv, tex, width, height, cols, rows, text_cols, text_rows })
         }
     }
 
-    /// Upload the grid (sized `cols` x `rows` for this view), draw, Present.
+    /// Upload the scene grid (`cols` x `rows`) and the text layer (`text_cols` x `text_rows`;
+    /// only its glyphs and text colours are used), draw, Present.
     /// Errors (e.g. device removed) are returned to the caller.
-    pub fn draw(&self, gpu: &Gpu, cells: &Cells) -> Result<()> {
+    pub fn draw(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells) -> Result<()> {
         unsafe {
             let ctx = &gpu.ctx;
-            let [(ch, ch_srv), (fg, fg_srv), (bg, bg_srv)] = &self.tex;
+            let [(ch, ch_srv), (fg, fg_srv), (bg, bg_srv), (tch, tch_srv), (tfg, tfg_srv)] = &self.tex;
+            ctx.UpdateSubresource(tch, 0, None, text.ch.as_ptr() as *const c_void, self.text_cols, 0);
+            ctx.UpdateSubresource(tfg, 0, None, text.fg.as_ptr() as *const c_void, self.text_cols * 4, 0);
             ctx.UpdateSubresource(ch, 0, None, cells.ch.as_ptr() as *const c_void, self.cols, 0);
             ctx.UpdateSubresource(fg, 0, None, cells.fg.as_ptr() as *const c_void, self.cols * 4, 0);
-            ctx.UpdateSubresource(bg, 0, None, cells.bg.as_ptr() as *const c_void, self.cols * 4, 0);
-            ctx.PSSetShaderResources(0, Some(&[ch_srv.clone(), gpu.atlas.clone(), fg_srv.clone(), bg_srv.clone()]));
+            if cells.bg_dirty {
+                ctx.UpdateSubresource(bg, 0, None, cells.bg.as_ptr() as *const c_void, self.cols * 4, 0);
+                cells.bg_dirty = false;
+            }
+            ctx.PSSetShaderResources(
+                0,
+                Some(&[ch_srv.clone(), gpu.atlas.clone(), fg_srv.clone(), bg_srv.clone(), tch_srv.clone(), tfg_srv.clone()]),
+            );
             // Flip-model Present unbinds the render target, so bind it every frame.
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -291,24 +354,27 @@ fn blob_bytes(b: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
 
-/// Rasterise printable ASCII (32..126) of a monospace system font into a 16x8-cell,
-/// one-byte-per-pixel coverage bitmap. Returns (cell_w, cell_h, pixels).
+/// Rasterise printable ASCII (32..126) of a monospace system font into a 16x8-slot,
+/// one-byte-per-pixel coverage bitmap. Each glyph sits at the top-left of a slot padded to
+/// power-of-two dimensions. Returns (glyph_w, glyph_h, (slot_w, slot_h), pixels).
 ///
 /// GDI is used because it is always present, needs no extra crate or embedded font data,
 /// and gives grayscale-antialiased glyphs at any DPI-scaled size in ~30 lines.
-fn rasterise_atlas(font_px: i32) -> (u32, u32, Vec<u8>) {
+fn rasterise_atlas(font_px: i32) -> (u32, u32, (u32, u32), Vec<u8>) {
     unsafe {
         let dc = CreateCompatibleDC(None);
         let font = CreateFontW(
-            -font_px, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+            -font_px.max(1), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
             DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
             (FIXED_PITCH.0 | FF_MODERN.0) as u32, w!("Consolas"),
         );
         let old_font = SelectObject(dc, font.into());
         let mut tm = TEXTMETRICW::default();
         let _ = GetTextMetricsW(dc, &mut tm);
-        let (cw, ch) = (tm.tmAveCharWidth as u32, tm.tmHeight as u32);
-        let (w, h) = (cw * 16, ch * 8);
+        // Tiny fonts can report a zero width; a cell is never smaller than one pixel.
+        let (cw, ch) = ((tm.tmAveCharWidth as u32).max(1), (tm.tmHeight as u32).max(1));
+        let (sw, sh) = (cw.next_power_of_two(), ch.next_power_of_two());
+        let (w, h) = (sw * 16, sh * 8);
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -328,7 +394,7 @@ fn rasterise_atlas(font_px: i32) -> (u32, u32, Vec<u8>) {
         SetTextColor(dc, COLORREF(0x00FF_FFFF));
         SetBkMode(dc, TRANSPARENT);
         for c in 32u16..127 {
-            let (x, y) = ((c % 16) as u32 * cw, (c / 16) as u32 * ch);
+            let (x, y) = ((c % 16) as u32 * sw, (c / 16) as u32 * sh);
             let _ = TextOutW(dc, x as i32, y as i32, &[c]);
         }
         let _ = GdiFlush();
@@ -340,6 +406,6 @@ fn rasterise_atlas(font_px: i32) -> (u32, u32, Vec<u8>) {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteObject(font.into());
         let _ = DeleteDC(dc);
-        (cw, ch, pixels)
+        (cw, ch, (sw, sh), pixels)
     }
 }

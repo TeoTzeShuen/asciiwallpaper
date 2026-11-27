@@ -4,7 +4,7 @@
 //! window hands changes to the main loop as `Request`s, which applies them and reports back
 //! through `set_status`. Everything runs on the main thread, inside its message pump.
 
-use crate::config::{self, Config, Layout, MAX_FPS, Scene};
+use crate::config::{self, Config, Layout, MAX_FPS, MAX_SCALE, MIN_SCALE, Scene};
 use crate::render::Rgb;
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
@@ -47,6 +47,8 @@ const ID_URL: i32 = 110;
 const ID_AUTOSTART: i32 = 111;
 const ID_STATUS: i32 = 112;
 const ID_QUIT: i32 = 113;
+const ID_SCALE: i32 = 114;
+const ID_TEXT_SCALE: i32 = 115;
 
 #[derive(Default)]
 struct Ui {
@@ -238,7 +240,7 @@ unsafe fn create_settings() -> Result<()> {
         let s = |v: i32| v * dpi as i32 / 96;
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let height = MARGIN + 8 * ROW + 46;
+        let height = MARGIN + 10 * ROW + 46;
         let mut rc = RECT { left: 0, top: 0, right: s(W), bottom: s(height) };
         AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi)?;
         let hwnd = CreateWindowExW(
@@ -291,8 +293,16 @@ unsafe fn create_settings() -> Result<()> {
         add(w!("EDIT"), &cur.fps.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(2), 50, H, ID_FPS);
         add(w!("STATIC"), &format!("fps (1-{MAX_FPS}, for sphere and animations)"), 0, WINDOW_EX_STYLE(0), X + 58, y(2) + 3, 290, H, -1);
 
-        label("Display", 3);
-        let display = add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(3), 200, 200, ID_DISPLAY);
+        label("Glyph size", 3);
+        add(w!("EDIT"), &cur.glyph_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(3), 50, H, ID_SCALE);
+        add(w!("STATIC"), &format!("scene characters ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(3) + 3, 290, H, -1);
+
+        label("Text size", 4);
+        add(w!("EDIT"), &cur.text_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(4), 50, H, ID_TEXT_SCALE);
+        add(w!("STATIC"), &format!("usage overlay ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(4) + 3, 290, H, -1);
+
+        label("Display", 5);
+        let display = add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(5), 200, 200, ID_DISPLAY);
         combo_add(display, "Span all monitors");
         combo_add(display, "Mirror on each monitor");
         let chosen = if let Layout::Monitor(n) = cur.layout { n } else { 0 };
@@ -306,22 +316,22 @@ unsafe fn create_settings() -> Result<()> {
             Layout::Monitor(n) => n + 1,
         });
 
-        label("Background", 4);
+        label("Background", 6);
         const SS_SUNKEN: u32 = 0x1000; // sunken border (lives in a module we do not enable)
-        add(w!("STATIC"), "", SS_SUNKEN, WINDOW_EX_STYLE(0), X, y(4), 34, H, ID_SWATCH);
-        add(w!("STATIC"), &config::hex(cur.bg), 0, WINDOW_EX_STYLE(0), X + 42, y(4) + 3, 70, H, ID_BG);
-        add(w!("BUTTON"), "Change...", button, WINDOW_EX_STYLE(0), X + 118, y(4), 82, H + 1, ID_COLOUR);
+        add(w!("STATIC"), "", SS_SUNKEN, WINDOW_EX_STYLE(0), X, y(6), 34, H, ID_SWATCH);
+        add(w!("STATIC"), &config::hex(cur.bg), 0, WINDOW_EX_STYLE(0), X + 42, y(6) + 3, 70, H, ID_BG);
+        add(w!("BUTTON"), "Change...", button, WINDOW_EX_STYLE(0), X + 118, y(6), 82, H + 1, ID_COLOUR);
         set_swatch(hwnd, cur.bg);
 
-        label("Usage URL", 5);
-        add(w!("EDIT"), &cur.data_url, edit_style, WS_EX_CLIENTEDGE, X, y(5), W - X - MARGIN, H, ID_URL);
+        label("Usage URL", 7);
+        add(w!("EDIT"), &cur.data_url, edit_style, WS_EX_CLIENTEDGE, X, y(7), W - X - MARGIN, H, ID_URL);
 
-        let check = add(w!("BUTTON"), "Start with Windows", tab | BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), X, y(6), 200, H, ID_AUTOSTART);
+        let check = add(w!("BUTTON"), "Start with Windows", tab | BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), X, y(8), 200, H, ID_AUTOSTART);
         if config::autostart() {
             SendMessageW(check, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
         }
 
-        add(w!("STATIC"), "Leave the URL empty to hide the usage overlay.", 0, WINDOW_EX_STYLE(0), MARGIN, y(7) + 3, W - 2 * MARGIN, H, ID_STATUS);
+        add(w!("STATIC"), "Leave the URL empty to hide the usage overlay.", 0, WINDOW_EX_STYLE(0), MARGIN, y(9) + 3, W - 2 * MARGIN, H, ID_STATUS);
 
         let by = height - MARGIN - H - 2;
         add(w!("BUTTON"), "Quit wallpaper", button, WINDOW_EX_STYLE(0), MARGIN, by, 110, H + 2, ID_QUIT);
@@ -386,6 +396,16 @@ unsafe fn read_settings(hwnd: HWND) -> std::result::Result<(Config, bool), Strin
             n => Layout::Monitor(n - 1),
         };
         let fps = text(hwnd, ID_FPS).parse().ok().filter(|n| (1..=MAX_FPS).contains(n)).ok_or(format!("Frame rate must be a number from 1 to {MAX_FPS}."))?;
+        let glyph_scale = text(hwnd, ID_SCALE)
+            .parse()
+            .ok()
+            .filter(|&x| config::valid_scale(x))
+            .ok_or(format!("Glyph size must be a number from {MIN_SCALE} to {MAX_SCALE}."))?;
+        let text_scale = text(hwnd, ID_TEXT_SCALE)
+            .parse()
+            .ok()
+            .filter(|&x| config::valid_scale(x))
+            .ok_or(format!("Text size must be a number from {MIN_SCALE} to {MAX_SCALE}."))?;
         let data_url = text(hwnd, ID_URL);
         if !data_url.is_empty() && !config::valid_url(&data_url) {
             return Err("The usage URL must start with http:// or https://".into());
@@ -395,7 +415,7 @@ unsafe fn read_settings(hwnd: HWND) -> std::result::Result<(Config, bool), Strin
             return Err("Choose an animation file or folder.".into());
         }
         let autostart = SendMessageW(item(hwnd, ID_AUTOSTART), BM_GETCHECK, None, None).0 as u32 == BST_CHECKED.0;
-        Ok((Config { scene, anim, fps, layout, bg: ui(|u| u.bg), data_url }, autostart))
+        Ok((Config { scene, anim, fps, layout, bg: ui(|u| u.bg), data_url, glyph_scale, text_scale }, autostart))
     }
 }
 

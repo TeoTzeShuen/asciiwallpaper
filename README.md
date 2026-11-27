@@ -37,6 +37,22 @@ roughly with it. It has no effect on the clock, which always redraws once a seco
 Tuning constants (sphere size, light direction, spin speed, glow) are at the top of the
 sphere section in `src/scene.rs`.
 
+### Glyph size
+
+`--scale X` (or Glyph size in settings) shrinks the characters, from 1 (the default size) down
+to 0.01. The grid fills the same screen with more, smaller cells, so the clock and animations get
+smaller while the sphere keeps its size and gains detail.
+
+`--text-scale X` (or Text size in settings, same range) sizes the usage overlay separately. It
+is drawn as its own layer on top of the scene, so it stays readable however small the scene
+glyphs are. The font is rasterised
+once at full size; smaller glyphs are drawn from its mipmaps, so they keep their shape.
+
+Cells are whole pixels and at least one pixel wide, so the size moves in small steps and stops
+shrinking around 0.08 (a 1x2-pixel cell at the default font size); smaller values look the same.
+Small sizes cost more: on one 1920x1080 monitor at 15 fps the sphere uses about 1.5% of a CPU
+core at 0.25, 4.5% at 0.1 and 7% at 0.05, against under 1% at 1.
+
 ### Animations
 
 `--anim PATH` plays a frame-file animation at `--fps` (default 15), looping and centred.
@@ -114,6 +130,7 @@ open the settings window:
 
 - Scene (clock, sphere or animation), with File... and Folder... pickers for animations
 - Frame rate
+- Glyph size and text size (see below)
 - Display: span all monitors, mirror on each, or one monitor only
 - Background colour (Windows colour picker)
 - Usage URL for the overlay (empty hides it)

@@ -8,6 +8,9 @@ use windows::Win32::System::Registry::*;
 use windows::core::*;
 
 pub const MAX_FPS: u32 = 30;
+/// Glyph size range; 1 = the default font size.
+pub const MIN_SCALE: f32 = 0.01;
+pub const MAX_SCALE: f32 = 1.0;
 
 /// Which part of the desktop to draw on.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -42,11 +45,16 @@ pub struct Config {
     pub bg: Rgb,
     /// JSON endpoint for the usage overlay; empty = no overlay.
     pub data_url: String,
+    /// Glyph size relative to the default, MIN_SCALE..=MAX_SCALE. Smaller glyphs fit more
+    /// character cells on screen.
+    pub glyph_scale: f32,
+    /// Size of the text layer (the usage overlay), same range, independent of `glyph_scale`.
+    pub text_scale: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { scene: Scene::Clock, anim: String::new(), fps: 15, layout: Layout::Span, bg: [0, 0, 0], data_url: String::new() }
+        Config { scene: Scene::Clock, anim: String::new(), fps: 15, layout: Layout::Span, bg: [0, 0, 0], data_url: String::new(), glyph_scale: 1.0, text_scale: 1.0 }
     }
 }
 
@@ -81,6 +89,12 @@ impl Config {
                 if let Some(s) = v["data_url"].as_str() {
                     c.data_url = s.into();
                 }
+                if let Some(x) = v["glyph_scale"].as_f64().map(|x| x as f32).filter(|&x| valid_scale(x)) {
+                    c.glyph_scale = x;
+                }
+                if let Some(x) = v["text_scale"].as_f64().map(|x| x as f32).filter(|&x| valid_scale(x)) {
+                    c.text_scale = x;
+                }
             }
             Err(e) => crate::log!("{}: {e}", p.display()),
         }
@@ -98,6 +112,9 @@ impl Config {
             "layout": layout_name(self.layout),
             "bg": hex(self.bg),
             "data_url": self.data_url,
+            // Rounded so the file says 0.1, not 0.100000001490116 (f32 -> f64).
+            "glyph_scale": (self.glyph_scale as f64 * 1000.0).round() / 1000.0,
+            "text_scale": (self.text_scale as f64 * 1000.0).round() / 1000.0,
         });
         std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).map_err(err)
     }
@@ -132,11 +149,21 @@ impl Config {
         if let Some(v) = flag("--bg") {
             self.bg = v.and_then(parse_hex).ok_or("--bg needs a hex colour like 102030")?;
         }
+        if let Some(v) = flag("--scale") {
+            self.glyph_scale = v.and_then(|x| x.parse().ok()).filter(|&x| valid_scale(x)).ok_or(format!("--scale needs a number from {MIN_SCALE} to {MAX_SCALE}"))?;
+        }
+        if let Some(v) = flag("--text-scale") {
+            self.text_scale = v.and_then(|x| x.parse().ok()).filter(|&x| valid_scale(x)).ok_or(format!("--text-scale needs a number from {MIN_SCALE} to {MAX_SCALE}"))?;
+        }
         if let Some(v) = flag("--data") {
             self.data_url = v.filter(|u| valid_url(u)).ok_or("--data needs an http:// or https:// URL")?.into();
         }
         Ok(())
     }
+}
+
+pub fn valid_scale(x: f32) -> bool {
+    (MIN_SCALE..=MAX_SCALE).contains(&x)
 }
 
 pub fn valid_url(u: &str) -> bool {

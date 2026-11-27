@@ -30,7 +30,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-const FONT_PX: i32 = 24; // glyph height at 96 DPI, scaled by the system DPI
+const FONT_PX: i32 = 24; // glyph height at 96 DPI and glyph scale 1, scaled by the system DPI
 const FG: Rgb = [64, 217, 89]; // clock text
 const ANIM_FG: Rgb = [200, 200, 200]; // animation text without its own colour
 const PAUSE_POLL_MS: u64 = 2000;
@@ -119,7 +119,9 @@ struct Screen {
     hwnd: HWND,
     view: render::View,
     cells: render::Cells,
-    /// Rows above the taskbar (or the window bottom): the overlay sits above this.
+    /// Text layer (the usage overlay), in its own cell size.
+    text: render::Cells,
+    /// Text-layer rows above the taskbar (or the window bottom): the overlay sits above this.
     usable_rows: i32,
 }
 
@@ -182,8 +184,8 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
             ui::set_status(&format!("Could not start: {e}"));
         }
 
-        let dpi = GetDpiForSystem() as i32;
-        let gpu = render::Gpu::new(FONT_PX * dpi / 96)?;
+        let mut gpu = render::Gpu::new(font_px(), live.cfg.glyph_scale, live.cfg.text_scale)?;
+        log!("glyph scale {}: cell {:?}; text scale {}: cell {:?}", live.cfg.glyph_scale, gpu.cell, live.cfg.text_scale, gpu.text_cell);
         let mut rects = Vec::new();
         let mut screens = Vec::new();
 
@@ -218,6 +220,15 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                         ui::set_status(&apply(&mut live, cfg, autostart));
                         if live.cfg != before {
                             ui::set_current(live.cfg.clone());
+                            if (live.cfg.glyph_scale, live.cfg.text_scale) != (before.glyph_scale, before.text_scale) {
+                                // New sizes: new shaders (the cell sizes are baked in).
+                                destroy_screens(&mut screens);
+                                match render::Gpu::new(font_px(), live.cfg.glyph_scale, live.cfg.text_scale) {
+                                    Ok(g) => gpu = g,
+                                    Err(e) => break 'main Err(e),
+                                }
+                                log!("glyph scale {}: cell {:?}; text scale {}: cell {:?}", live.cfg.glyph_scale, gpu.cell, live.cfg.text_scale, gpu.text_cell);
+                            }
                             // Rebuild the windows (the layout may have changed) and redraw now.
                             destroy_screens(&mut screens);
                             rects.clear();
@@ -270,10 +281,11 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                             }
                         }
                     }
+                    s.text.ch.fill(b' ');
                     if let Some(feed) = &live.feed {
-                        scene::usage(&mut s.cells, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
+                        scene::usage(&mut s.text, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
                     }
-                    if let Err(e) = s.view.draw(&gpu, &s.cells) {
+                    if let Err(e) = s.view.draw(&gpu, &mut s.cells, &s.text) {
                         break 'main Err(e);
                     }
                 }
@@ -308,6 +320,11 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
         let _ = CloseHandle(timer);
         result
     }
+}
+
+/// Full-size font height in pixels, including the system DPI scaling.
+fn font_px() -> i32 {
+    FONT_PX * unsafe { GetDpiForSystem() } as i32 / 96
 }
 
 /// Apply a config from the settings window: load it, save it, set autostart.
@@ -381,8 +398,9 @@ unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HW
         }
         let view = render::View::new(gpu, hwnd, w as u32, h as u32)?;
         let cells = render::Cells::new(view.cols, view.rows);
-        let usable_rows = (h - taskbar_overlap(parent, rc)) / gpu.cell.1 as i32;
-        Ok(Screen { hwnd, view, cells, usable_rows })
+        let text = render::Cells::new(view.text_cols, view.text_rows);
+        let usable_rows = (h - taskbar_overlap(parent, rc)) / gpu.text_cell.1 as i32;
+        Ok(Screen { hwnd, view, cells, text, usable_rows })
     }
 }
 

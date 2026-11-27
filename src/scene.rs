@@ -59,21 +59,40 @@ pub fn sphere(c: &mut Cells, cell: (u32, u32), t: f32, bg: Rgb) {
     let light = normalize(LIGHT);
     let (sa, ca) = (t * SPIN).sin_cos();
     let (st, ct) = TILT.sin_cos();
+    let centre = |x: u32, y: u32| ((x as f32 + 0.5) * cw - cx, (y as f32 + 0.5) * ch - cy);
 
-    for y in 0..c.rows {
-        for x in 0..c.cols {
+    // The glow never changes, so it is only computed when the background colour (or the
+    // grid) is new. exp(-(x^2 + y^2)) = exp(-x^2) * exp(-y^2): one exp per row and column.
+    let tag = 1 << 32 | u64::from(bg[0]) << 16 | u64::from(bg[1]) << 8 | u64::from(bg[2]);
+    if c.bg_tag != tag {
+        let reach = GLOW_REACH * r;
+        let gx: Vec<f32> = (0..c.cols).map(|x| (-(centre(x, 0).0 / reach).powi(2)).exp()).collect();
+        let gy: Vec<f32> = (0..c.rows).map(|y| (-(centre(0, y).1 / reach).powi(2)).exp()).collect();
+        for (y, row) in c.bg.chunks_mut(c.cols as usize).enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
+                let glow = GLOW_PEAK * gx[x] * gy[y];
+                *cell = rgba(bg.map(|v| (v as f32 + glow).min(255.0) as u8));
+            }
+        }
+        c.bg_tag = tag;
+        c.bg_dirty = true;
+    }
+
+    // Only the cells around the sphere can hold anything; the rest are blank.
+    c.ch.fill(b' ');
+    let x0 = ((cx - r) / cw).floor().max(0.0) as u32;
+    let x1 = (((cx + r) / cw).ceil() as u32).min(c.cols);
+    let y0 = ((cy - r) / ch).floor().max(0.0) as u32;
+    let y1 = (((cy + r) / ch).ceil() as u32).min(c.rows);
+    for y in y0..y1 {
+        for x in x0..x1 {
             let i = (y * c.cols + x) as usize;
-            let (px, py) = ((x as f32 + 0.5) * cw - cx, (y as f32 + 0.5) * ch - cy);
-
-            let d2 = (px * px + py * py) / (GLOW_REACH * r).powi(2);
-            let glow = GLOW_PEAK * (-d2).exp();
-            c.bg[i] = rgba(bg.map(|v| (v as f32 + glow).min(255.0) as u8));
+            let (px, py) = centre(x, y);
 
             // Surface normal in view space (x right, y up, z towards the viewer).
             let (nx, ny) = (px / r, -py / r);
             let rr = nx * nx + ny * ny;
             if rr > 1.0 {
-                c.ch[i] = b' ';
                 continue;
             }
             let nz = (1.0 - rr).sqrt();
