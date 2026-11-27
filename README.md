@@ -107,13 +107,37 @@ it as the start of a comment.
 Layout changes (resolution, monitors added or removed) are picked up on the next tick. With
 `--monitor N`, if monitor N goes away the program exits and restores the wallpaper.
 
+## Settings
+
+A tray icon (a green `@`) appears while the wallpaper runs. Click it, with either button, to
+open the settings window:
+
+- Scene (clock, sphere or animation), with File... and Folder... pickers for animations
+- Frame rate
+- Display: span all monitors, mirror on each, or one monitor only
+- Background colour (Windows colour picker)
+- Usage URL for the overlay (empty hides it)
+- Start with Windows (a per-user `Run` registry entry; no admin rights needed)
+
+Apply switches to the new settings straight away and saves them to
+`%APPDATA%\asciiwallpaper\config.json`. If they can't be applied (say, the animation path
+doesn't exist), the old settings keep running and the window says why. Quit wallpaper
+stops the program.
+
+Starting the program again while it runs opens the running copy's settings window. Command-line
+flags override the saved settings for that run only. If the saved settings can't load at
+startup, the wallpaper falls back to the clock and opens the settings window with the reason.
+
+On Windows 11, new tray icons start in the overflow area (the `^` next to the clock). Drag the
+icon onto the taskbar to keep it visible.
+
 ## Stop
 
 ```
 target\release\asciiwallpaper.exe --quit
 ```
 
-This signals the running instance through a named event (`Local\AsciiWallpaperQuit`). The
+Or use Quit wallpaper in the settings window. `--quit` signals the running instance through a named event (`Local\AsciiWallpaperQuit`). The
 instance destroys its window and re-applies the current wallpaper so the desktop isn't
 left black. Ctrl+C or closing the console does the same when started with `--console` or
 as a debug build. As a last resort, `taskkill /im asciiwallpaper.exe /f` works, but the

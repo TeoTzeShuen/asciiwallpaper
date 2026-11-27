@@ -1,0 +1,215 @@
+//! Settings: defaults, the JSON config file, command-line overrides and the autostart entry.
+
+use crate::render::Rgb;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Registry::*;
+use windows::core::*;
+
+pub const MAX_FPS: u32 = 30;
+
+/// Which part of the desktop to draw on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Layout {
+    /// One canvas across all monitors (e.g. 32:9 over two 16:9 screens).
+    Span,
+    /// One monitor only (1 = leftmost); the others keep the normal wallpaper.
+    Monitor(usize),
+    /// The same picture on every monitor.
+    Mirror,
+}
+
+/// What to draw.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Scene {
+    /// Big-digit clock; redraws once a second.
+    Clock,
+    /// Spinning shaded sphere; redraws at `fps`.
+    Sphere,
+    /// Frame-file animation from `anim`.
+    Anim,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Config {
+    pub scene: Scene,
+    /// Folder of `.txt` frames or a single text file, for `Scene::Anim`.
+    pub anim: String,
+    /// Frame rate of animated scenes, 1..=MAX_FPS.
+    pub fps: u32,
+    pub layout: Layout,
+    pub bg: Rgb,
+    /// JSON endpoint for the usage overlay; empty = no overlay.
+    pub data_url: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { scene: Scene::Clock, anim: String::new(), fps: 15, layout: Layout::Span, bg: [0, 0, 0], data_url: String::new() }
+    }
+}
+
+/// `%APPDATA%\asciiwallpaper\config.json`
+pub fn path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("asciiwallpaper").join("config.json"))
+}
+
+impl Config {
+    /// The saved config, or defaults if there is none. Unknown or invalid fields are ignored.
+    pub fn load() -> Config {
+        let mut c = Config::default();
+        let Some(p) = path() else { return c };
+        let Ok(text) = std::fs::read_to_string(&p) else { return c };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(v) => {
+                if let Some(s) = v["scene"].as_str().and_then(parse_scene) {
+                    c.scene = s;
+                }
+                if let Some(s) = v["anim"].as_str() {
+                    c.anim = s.into();
+                }
+                if let Some(n) = v["fps"].as_u64().filter(|n| (1..=MAX_FPS as u64).contains(n)) {
+                    c.fps = n as u32;
+                }
+                if let Some(l) = v["layout"].as_str().and_then(parse_layout) {
+                    c.layout = l;
+                }
+                if let Some(bg) = v["bg"].as_str().and_then(parse_hex) {
+                    c.bg = bg;
+                }
+                if let Some(s) = v["data_url"].as_str() {
+                    c.data_url = s.into();
+                }
+            }
+            Err(e) => crate::log!("{}: {e}", p.display()),
+        }
+        c
+    }
+
+    pub fn save(&self) -> std::result::Result<(), String> {
+        let p = path().ok_or("APPDATA is not set")?;
+        let err = |e: std::io::Error| format!("{}: {e}", p.display());
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(err)?;
+        let v = json!({
+            "scene": scene_name(self.scene),
+            "anim": self.anim,
+            "fps": self.fps,
+            "layout": layout_name(self.layout),
+            "bg": hex(self.bg),
+            "data_url": self.data_url,
+        });
+        std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).map_err(err)
+    }
+
+    /// Command-line flags override the config for this run (they are not saved).
+    pub fn apply_args(&mut self, args: &[String]) -> std::result::Result<(), String> {
+        // Some(value-or-None) when the flag is present.
+        let flag = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).map(String::as_str));
+        if let Some(v) = flag("--scene") {
+            self.scene = v.and_then(parse_scene).ok_or("--scene needs one of: clock, sphere, anim")?;
+        }
+        if let Some(v) = flag("--anim") {
+            if self.scene != Scene::Anim && flag("--scene").is_some() {
+                return Err("--anim plays an animation; leave out --scene or use --scene anim".into());
+            }
+            self.anim = v.ok_or("--anim needs a folder of .txt frames or a text file")?.into();
+            self.scene = Scene::Anim;
+        }
+        if let Some(v) = flag("--fps") {
+            self.fps = v.and_then(|n| n.parse().ok()).filter(|n| (1..=MAX_FPS).contains(n)).ok_or(format!("--fps needs a number from 1 to {MAX_FPS}"))?;
+        }
+        if flag("--span").is_some() {
+            self.layout = Layout::Span;
+        }
+        if flag("--mirror").is_some() {
+            self.layout = Layout::Mirror;
+        }
+        if let Some(v) = flag("--monitor") {
+            let n = v.and_then(|n| n.parse().ok()).filter(|&n| n >= 1).ok_or("--monitor needs a number: 1 = leftmost monitor")?;
+            self.layout = Layout::Monitor(n);
+        }
+        if let Some(v) = flag("--bg") {
+            self.bg = v.and_then(parse_hex).ok_or("--bg needs a hex colour like 102030")?;
+        }
+        if let Some(v) = flag("--data") {
+            self.data_url = v.filter(|u| valid_url(u)).ok_or("--data needs an http:// or https:// URL")?.into();
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_url(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+fn parse_scene(s: &str) -> Option<Scene> {
+    match s {
+        "clock" => Some(Scene::Clock),
+        "sphere" => Some(Scene::Sphere),
+        "anim" => Some(Scene::Anim),
+        _ => None,
+    }
+}
+
+fn scene_name(s: Scene) -> &'static str {
+    match s {
+        Scene::Clock => "clock",
+        Scene::Sphere => "sphere",
+        Scene::Anim => "anim",
+    }
+}
+
+/// `span`, `mirror` or `monitor:N`.
+fn parse_layout(s: &str) -> Option<Layout> {
+    match s {
+        "span" => Some(Layout::Span),
+        "mirror" => Some(Layout::Mirror),
+        _ => s.strip_prefix("monitor:")?.parse().ok().filter(|&n| n >= 1).map(Layout::Monitor),
+    }
+}
+
+fn layout_name(l: Layout) -> String {
+    match l {
+        Layout::Span => "span".into(),
+        Layout::Mirror => "mirror".into(),
+        Layout::Monitor(n) => format!("monitor:{n}"),
+    }
+}
+
+/// `RRGGBB`, with or without a leading `#`.
+pub fn parse_hex(s: &str) -> Option<Rgb> {
+    let hex = s.trim().trim_start_matches('#');
+    let v = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6)?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+pub fn hex([r, g, b]: Rgb) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("asciiwallpaper");
+
+/// Whether the per-user Run entry exists.
+pub fn autostart() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+}
+
+/// Add or remove the per-user Run entry pointing at this executable (started without flags,
+/// so it uses the saved config).
+pub fn set_autostart(on: bool) -> std::result::Result<(), String> {
+    unsafe {
+        let r = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ.0, Some(cmd.as_ptr() as _), (cmd.len() * 2) as u32)
+        } else {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) {
+                ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
+                r => r,
+            }
+        };
+        if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("Start with Windows: {}", Error::from(r.to_hresult()).message())) }
+    }
+}

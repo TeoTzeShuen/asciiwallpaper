@@ -1,6 +1,6 @@
 //! Background fetch of usage data (JSON over HTTP) for the on-screen overlay.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Networking::WinHttp::*;
@@ -23,13 +23,15 @@ pub struct Feed {
     pub error: Option<String>,
 }
 
-/// Start a thread that fetches `url` now and then every `interval`.
+/// Start a thread that fetches `url` now and then every `interval`. The thread ends after
+/// its next fetch once the returned feed is dropped (e.g. when the URL changes).
 pub fn spawn(url: String, interval: Duration) -> Arc<Mutex<Feed>> {
     let feed = Arc::new(Mutex::new(Feed::default()));
-    let out = feed.clone();
+    let out: Weak<Mutex<Feed>> = Arc::downgrade(&feed);
     std::thread::spawn(move || {
         loop {
             let result = http_get(&url).map_err(describe).and_then(|body| parse(&body));
+            let Some(out) = out.upgrade() else { return };
             let mut f = out.lock().unwrap();
             match result {
                 Ok(usage) => {
@@ -42,6 +44,7 @@ pub fn spawn(url: String, interval: Duration) -> Arc<Mutex<Feed>> {
                 }
             }
             drop(f);
+            drop(out);
             std::thread::sleep(interval);
         }
     });

@@ -1,17 +1,23 @@
 //! asciiwallpaper: ASCII scenes rendered with Direct3D 11 behind the desktop icons.
 //!
-//! Run `asciiwallpaper --quit` (or Ctrl+C with `--console`) to stop it.
+//! Settings come from `%APPDATA%\asciiwallpaper\config.json` (edited through the tray icon's
+//! settings window), with command-line flags overriding them for one run.
+//! Run `asciiwallpaper --quit` (or use Quit in the settings window) to stop it.
 
 // Release builds have no console window; debug builds keep one for logging.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod config;
 mod data;
 mod render;
 mod scene;
+mod ui;
 
+use config::{Config, Layout, Scene};
 use render::Rgb;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -27,12 +33,8 @@ use windows::core::*;
 const FONT_PX: i32 = 24; // glyph height at 96 DPI, scaled by the system DPI
 const FG: Rgb = [64, 217, 89]; // clock text
 const ANIM_FG: Rgb = [200, 200, 200]; // animation text without its own colour
-const BG: Rgb = [0, 0, 0]; // default; override with --bg RRGGBB
-/// Frame rate of animated scenes; override with --fps N (1..=MAX_FPS).
-const ANIM_FPS: u32 = 15;
-const MAX_FPS: u32 = 30;
 const PAUSE_POLL_MS: u64 = 2000;
-/// How often `--data` is fetched.
+/// How often the usage URL is fetched.
 const DATA_INTERVAL: Duration = Duration::from_secs(60);
 /// Overlay padding from the bottom-left corner of the usable area, in cells.
 const PAD_COLS: i32 = 2;
@@ -51,105 +53,6 @@ static PREVIEW: AtomicBool = AtomicBool::new(false);
 /// Set while we destroy our own windows, so WM_DESTROY doesn't end the program.
 static OWN_DESTROY: AtomicBool = AtomicBool::new(false);
 
-/// Which part of the desktop to draw on.
-#[derive(Clone, Copy)]
-enum Layout {
-    /// One canvas across all monitors (e.g. 32:9 over two 16:9 screens).
-    Span,
-    /// One monitor only (1 = leftmost); the others keep the normal wallpaper.
-    Monitor(usize),
-    /// The same picture on every monitor.
-    Mirror,
-}
-
-/// What to draw.
-#[derive(Clone, Copy, PartialEq)]
-enum Scene {
-    /// Big-digit clock; redraws once a second.
-    Clock,
-    /// Spinning shaded sphere; redraws at the animation frame rate.
-    Sphere,
-    /// Frame-file animation from `--anim`.
-    Anim,
-}
-
-/// Everything set from the command line.
-struct Opts {
-    layout: Layout,
-    scene: Scene,
-    bg: Rgb,
-    fps: u32,
-    /// `--data URL`: JSON endpoint for the usage overlay.
-    data: Option<String>,
-    /// `--anim PATH`: frames loaded at startup.
-    anim: Option<anim::Anim>,
-}
-
-fn parse_opts(args: &[String]) -> std::result::Result<Opts, String> {
-    let anim = parse_anim(args)?;
-    let scene = if anim.is_some() { Scene::Anim } else { parse_scene(args)? };
-    Ok(Opts { layout: parse_layout(args)?, scene, bg: parse_bg(args)?, fps: parse_fps(args)?, data: parse_data(args)?, anim })
-}
-
-fn parse_anim(args: &[String]) -> std::result::Result<Option<anim::Anim>, String> {
-    let Some(i) = args.iter().position(|a| a == "--anim") else { return Ok(None) };
-    if args.iter().any(|a| a == "--scene") {
-        return Err("use either --scene or --anim, not both".into());
-    }
-    let path = args.get(i + 1).ok_or("--anim needs a folder of .txt frames or a text file")?;
-    let a = anim::Anim::load(std::path::Path::new(path))?;
-    log!("anim: {} frame(s) from {path}", a.len());
-    Ok(Some(a))
-}
-
-fn parse_data(args: &[String]) -> std::result::Result<Option<String>, String> {
-    let Some(i) = args.iter().position(|a| a == "--data") else { return Ok(None) };
-    match args.get(i + 1) {
-        Some(u) if u.starts_with("http://") || u.starts_with("https://") => Ok(Some(u.clone())),
-        _ => Err("--data needs an http:// or https:// URL".into()),
-    }
-}
-
-fn parse_scene(args: &[String]) -> std::result::Result<Scene, String> {
-    let Some(i) = args.iter().position(|a| a == "--scene") else { return Ok(Scene::Clock) };
-    match args.get(i + 1).map(String::as_str) {
-        Some("clock") => Ok(Scene::Clock),
-        Some("sphere") => Ok(Scene::Sphere),
-        _ => Err("--scene needs one of: clock, sphere".into()),
-    }
-}
-
-fn parse_fps(args: &[String]) -> std::result::Result<u32, String> {
-    let Some(i) = args.iter().position(|a| a == "--fps") else { return Ok(ANIM_FPS) };
-    match args.get(i + 1).and_then(|n| n.parse().ok()) {
-        Some(n) if (1..=MAX_FPS).contains(&n) => Ok(n),
-        _ => Err(format!("--fps needs a number from 1 to {MAX_FPS}")),
-    }
-}
-
-fn parse_layout(args: &[String]) -> std::result::Result<Layout, String> {
-    if let Some(i) = args.iter().position(|a| a == "--monitor") {
-        return match args.get(i + 1).and_then(|n| n.parse().ok()) {
-            Some(n) if n >= 1 => Ok(Layout::Monitor(n)),
-            _ => Err("--monitor needs a number: 1 = leftmost monitor".into()),
-        };
-    }
-    if args.iter().any(|a| a == "--mirror") {
-        return Ok(Layout::Mirror);
-    }
-    Ok(Layout::Span)
-}
-
-/// `--bg RRGGBB` (a leading `#` is allowed); default `BG`.
-fn parse_bg(args: &[String]) -> std::result::Result<Rgb, String> {
-    let Some(i) = args.iter().position(|a| a == "--bg") else { return Ok(BG) };
-    let hex = args.get(i + 1).map(|s| s.trim_start_matches('#')).unwrap_or("");
-    match u32::from_str_radix(hex, 16) {
-        Ok(v) if hex.len() == 6 => Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8]),
-        _ => Err("--bg needs a hex colour like 102030".into()),
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     unsafe {
@@ -166,26 +69,34 @@ fn main() {
         if args.iter().any(|a| a == "--console") {
             let _ = AllocConsole();
         }
-        let opts = match parse_opts(&args) {
-            Ok(o) => o,
-            Err(e) => {
-                log!("{e}");
-                return;
-            }
-        };
+        let mut cfg = Config::load();
+        if let Err(e) = cfg.apply_args(&args) {
+            log!("{e}");
+            return;
+        }
 
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let quit = CreateEventW(None, true, false, QUIT_EVENT).expect("CreateEvent");
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            log!("already running");
+            // Launching it again opens the running instance's settings.
+            match FindWindowW(ui::TRAY_CLASS, None) {
+                Ok(tray) => {
+                    // Let the running instance bring its window to the front.
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(Some(tray), ui::WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+                    log!("already running; opened its settings");
+                }
+                Err(_) => log!("already running"),
+            }
             return;
         }
         QUIT.store(quit.0 as isize, Ordering::Relaxed);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
 
-        if let Err(e) = run(quit, opts) {
+        if let Err(e) = run(quit, cfg) {
             log!("error: {e}");
         }
+        ui::shutdown();
         if !PREVIEW.load(Ordering::Relaxed) {
             restore_wallpaper();
         }
@@ -212,14 +123,43 @@ struct Screen {
     usable_rows: i32,
 }
 
-unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
-    let Opts { layout, scene, bg, fps, data, anim } = opts;
-    // Animated scenes redraw at `fps`; the rest once a second (for the clock and the overlay).
-    let animated = match scene {
-        Scene::Clock => false,
-        Scene::Sphere => true,
-        Scene::Anim => anim.as_ref().is_some_and(|a| a.len() > 1),
-    };
+/// The running config plus what it needs loaded: animation frames and the usage feed.
+struct Live {
+    cfg: Config,
+    anim: Option<anim::Anim>,
+    feed: Option<Arc<Mutex<data::Feed>>>,
+}
+
+impl Live {
+    /// Load what `cfg` needs. The usage feed is reused when the URL is unchanged.
+    fn new(cfg: Config, prev: Option<&Live>) -> std::result::Result<Live, String> {
+        let anim = match cfg.scene {
+            Scene::Anim => {
+                let a = anim::Anim::load(std::path::Path::new(&cfg.anim))?;
+                log!("anim: {} frame(s) from {}", a.len(), cfg.anim);
+                Some(a)
+            }
+            _ => None,
+        };
+        let feed = match prev {
+            _ if cfg.data_url.is_empty() => None,
+            Some(p) if p.cfg.data_url == cfg.data_url => p.feed.clone(),
+            _ => Some(data::spawn(cfg.data_url.clone(), DATA_INTERVAL)),
+        };
+        Ok(Live { cfg, anim, feed })
+    }
+
+    /// Animated scenes redraw at `fps`; the rest once a second (for the clock and the overlay).
+    fn animated(&self) -> bool {
+        match self.cfg.scene {
+            Scene::Clock => false,
+            Scene::Sphere => true,
+            Scene::Anim => self.anim.as_ref().is_some_and(|a| a.len() > 1),
+        }
+    }
+}
+
+unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
     unsafe {
         // In preview, positions are plain screen coordinates (the desktop window's client area).
         let (parent, insert_after) =
@@ -227,17 +167,30 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: CLASS, ..Default::default() });
 
+        // A config that can't load (say, an animation that was moved) falls back to the clock,
+        // and the settings window opens to say why.
+        let (mut live, startup_error) = match Live::new(cfg.clone(), None) {
+            Ok(l) => (l, None),
+            Err(e) => {
+                log!("{e}");
+                (Live::new(Config { scene: Scene::Clock, ..cfg }, None).unwrap(), Some(e))
+            }
+        };
+        ui::init(hinst, live.cfg.clone())?;
+        if let Some(e) = startup_error {
+            ui::open_settings();
+            ui::set_status(&format!("Could not start: {e}"));
+        }
+
         let dpi = GetDpiForSystem() as i32;
         let gpu = render::Gpu::new(FONT_PX * dpi / 96)?;
         let mut rects = Vec::new();
         let mut screens = Vec::new();
-        let feed = data.map(|url| data::spawn(url, DATA_INTERVAL));
 
         // Plain wait timeouts are rounded to the ~15.6 ms system tick; a high-resolution
         // waitable timer keeps animation frames evenly spaced (Windows 10 1803+).
         let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
             .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))?;
-        let frame = Duration::from_secs(1) / fps;
         let start = Instant::now();
         let mut next_frame = start;
 
@@ -251,7 +204,28 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
                 if msg.message == WM_QUIT {
                     break 'main Ok(());
                 }
-                DispatchMessageW(&msg);
+                if !ui::dialog_message(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            for req in ui::take_requests() {
+                match req {
+                    ui::Request::Quit => break 'main Ok(()),
+                    ui::Request::Apply(cfg, autostart) => {
+                        let before = live.cfg.clone();
+                        ui::set_status(&apply(&mut live, cfg, autostart));
+                        if live.cfg != before {
+                            ui::set_current(live.cfg.clone());
+                            // Rebuild the windows (the layout may have changed) and redraw now.
+                            destroy_screens(&mut screens);
+                            rects.clear();
+                            last_sec = u16::MAX;
+                            next_frame = Instant::now();
+                        }
+                    }
+                }
             }
 
             let tick = GetTickCount64();
@@ -268,13 +242,11 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
 
             let t = GetLocalTime();
             let now = Instant::now();
+            let animated = live.animated();
             let due = if animated { now >= next_frame } else { t.wSecond != last_sec };
             if !paused && due {
                 // Rebuild the windows whenever the monitor layout changes (and on the first tick).
-                let new_rects = match target_rects(parent, layout) {
-                    Ok(r) => r,
-                    Err(e) => break Err(e),
-                };
+                let new_rects = target_rects(parent, live.cfg.layout);
                 if new_rects != rects {
                     destroy_screens(&mut screens);
                     rects = new_rects;
@@ -287,17 +259,18 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
                     }
                 }
                 let secs = (now - start).as_secs_f32();
+                let (bg, fps) = (live.cfg.bg, live.cfg.fps);
                 for s in &mut screens {
-                    match scene {
+                    match live.cfg.scene {
                         Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
                         Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
                         Scene::Anim => {
-                            if let Some(a) = &anim {
+                            if let Some(a) = &live.anim {
                                 a.draw(&mut s.cells, secs, fps, ANIM_FG, bg);
                             }
                         }
                     }
-                    if let Some(feed) = &feed {
+                    if let Some(feed) = &live.feed {
                         scene::usage(&mut s.cells, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
                     }
                     if let Err(e) = s.view.draw(&gpu, &s.cells) {
@@ -312,18 +285,16 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
                 }
                 last_sec = t.wSecond;
                 // Keep a steady cadence; if we fell behind (e.g. after a stall), don't try to catch up.
-                next_frame = (next_frame + frame).max(now);
+                next_frame = (next_frame + Duration::from_secs(1) / fps).max(now);
             }
 
             // Sleep until the next frame (or the next pause poll), waking for messages.
             let wait = if paused {
                 Duration::from_millis(PAUSE_POLL_MS)
+            } else if animated {
+                next_frame.saturating_duration_since(Instant::now())
             } else {
-                if animated {
-                    next_frame.saturating_duration_since(Instant::now())
-                } else {
-                    Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64)
-                }
+                Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64)
             };
             let due_time = -((wait.as_nanos() / 100) as i64); // negative = relative, in 100 ns units
             if let Err(e) = SetWaitableTimer(timer, &due_time, 0, None, None, false) {
@@ -339,11 +310,34 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
     }
 }
 
+/// Apply a config from the settings window: load it, save it, set autostart.
+/// Returns the message for the window's status line. On failure the old config keeps running.
+fn apply(live: &mut Live, cfg: Config, autostart: bool) -> String {
+    if let Layout::Monitor(n) = cfg.layout {
+        let count = monitor_rects().len();
+        if n > count {
+            return format!("Monitor {n} is not connected ({count} found).");
+        }
+    }
+    match Live::new(cfg, Some(live)) {
+        Ok(l) => *live = l,
+        Err(e) => return format!("Not applied: {e}"),
+    }
+    if let Err(e) = live.cfg.save() {
+        return format!("Applied, but not saved: {e}");
+    }
+    if let Err(e) = config::set_autostart(autostart) {
+        return format!("Applied and saved, but {e}");
+    }
+    "Applied and saved.".into()
+}
+
 /// Where to draw, in the parent's client coordinates: one rect per window.
-fn target_rects(parent: HWND, layout: Layout) -> Result<Vec<RECT>> {
+/// A monitor that isn't connected gives no rects (nothing is drawn until it comes back).
+fn target_rects(parent: HWND, layout: Layout) -> Vec<RECT> {
     if let Layout::Span = layout {
         let (w, h) = client_size(parent);
-        return Ok(vec![RECT { left: 0, top: 0, right: w, bottom: h }]);
+        return vec![RECT { left: 0, top: 0, right: w, bottom: h }];
     }
     let mut monitors = monitor_rects();
     for rc in &mut monitors {
@@ -353,11 +347,8 @@ fn target_rects(parent: HWND, layout: Layout) -> Result<Vec<RECT>> {
         *rc = RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y };
     }
     match layout {
-        Layout::Monitor(n) => match monitors.get(n - 1) {
-            Some(rc) => Ok(vec![*rc]),
-            None => Err(Error::new(E_INVALIDARG, format!("monitor {n} not found ({} connected)", monitors.len()))),
-        },
-        _ => Ok(monitors),
+        Layout::Monitor(n) => monitors.get(n - 1).map(|rc| vec![*rc]).unwrap_or_default(),
+        _ => monitors,
     }
 }
 
