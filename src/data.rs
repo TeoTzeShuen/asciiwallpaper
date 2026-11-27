@@ -63,7 +63,6 @@ pub fn spawn(url: String, interval: Duration, pause: Arc<Pause>) -> Arc<Mutex<Fe
     let out: Weak<Mutex<Feed>> = Arc::downgrade(&feed);
     std::thread::spawn(move || {
         let mut last_fetch: Option<Instant> = None;
-        let mut client: Option<Client> = None;
         loop {
             {
                 let mut p = pause.paused.lock().unwrap();
@@ -91,7 +90,7 @@ pub fn spawn(url: String, interval: Duration, pause: Arc<Pause>) -> Arc<Mutex<Fe
             if out.strong_count() == 0 {
                 return;
             }
-            let result = fetch(&mut client, &url).map_err(describe).and_then(|body| parse(&body));
+            let result = http_get(&url).map_err(describe).and_then(|body| parse(&body));
             last_fetch = Some(Instant::now());
             let Some(out) = out.upgrade() else { return };
             let mut f = out.lock().unwrap();
@@ -168,97 +167,64 @@ impl Drop for Handle {
     }
 }
 
-/// Reusable WinHTTP session and connection for one URL. `conn` is declared before `_session`
-/// so Rust drops the connection handle before its parent session handle.
-struct Client {
-    conn: Handle,
-    _session: Handle,
-    object: Vec<u16>,
-    flags: WINHTTP_OPEN_REQUEST_FLAGS,
-}
+/// GET `url` (http or https) and return the body. 5 s timeouts; non-200 is an error.
+fn http_get(url: &str) -> Result<String> {
+    unsafe {
+        let wurl: Vec<u16> = url.encode_utf16().collect();
+        let mut host = [0u16; 256];
+        let mut path = [0u16; 2048];
+        let mut extra = [0u16; 2048];
+        let mut uc = URL_COMPONENTS {
+            dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+            lpszHostName: PWSTR(host.as_mut_ptr()),
+            dwHostNameLength: host.len() as u32,
+            lpszUrlPath: PWSTR(path.as_mut_ptr()),
+            dwUrlPathLength: path.len() as u32,
+            lpszExtraInfo: PWSTR(extra.as_mut_ptr()),
+            dwExtraInfoLength: extra.len() as u32,
+            ..Default::default()
+        };
+        WinHttpCrackUrl(&wurl, 0, &mut uc)?;
+        // Path plus query string, NUL-terminated.
+        let mut object: Vec<u16> = path[..uc.dwUrlPathLength as usize].to_vec();
+        object.extend_from_slice(&extra[..uc.dwExtraInfoLength as usize]);
+        object.push(0);
 
-impl Client {
-    fn connect(url: &str) -> Result<Self> {
-        unsafe {
-            let wurl: Vec<u16> = url.encode_utf16().collect();
-            let mut host = [0u16; 256];
-            let mut path = [0u16; 2048];
-            let mut extra = [0u16; 2048];
-            let mut uc = URL_COMPONENTS {
-                dwStructSize: size_of::<URL_COMPONENTS>() as u32,
-                lpszHostName: PWSTR(host.as_mut_ptr()),
-                dwHostNameLength: host.len() as u32,
-                lpszUrlPath: PWSTR(path.as_mut_ptr()),
-                dwUrlPathLength: path.len() as u32,
-                lpszExtraInfo: PWSTR(extra.as_mut_ptr()),
-                dwExtraInfoLength: extra.len() as u32,
-                ..Default::default()
-            };
-            WinHttpCrackUrl(&wurl, 0, &mut uc)?;
-            // Path plus query string, NUL-terminated.
-            let mut object: Vec<u16> = path[..uc.dwUrlPathLength as usize].to_vec();
-            object.extend_from_slice(&extra[..uc.dwExtraInfoLength as usize]);
-            object.push(0);
+        let session = Handle(WinHttpOpen(w!("asciiwallpaper"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0)).ok()?;
+        WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000)?;
+        let conn = Handle(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), uc.nPort, 0)).ok()?;
+        let flags = if uc.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = Handle(WinHttpOpenRequest(conn.0, w!("GET"), PCWSTR(object.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags)).ok()?;
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0)?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())?;
 
-            let session = Handle(WinHttpOpen(w!("asciiwallpaper"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0)).ok()?;
-            WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000)?;
-            let conn = Handle(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), uc.nPort, 0)).ok()?;
-            let flags = if uc.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-            Ok(Client { conn, _session: session, object, flags })
+        let mut status = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut _),
+            &mut len,
+            std::ptr::null_mut(),
+        )?;
+        if status != 200 {
+            return Err(Error::new(E_FAIL, format!("HTTP {status}")));
         }
-    }
 
-    /// GET `self.object` over the open connection. 5 s timeouts; non-200 is an error.
-    fn get(&self) -> Result<String> {
-        unsafe {
-            let req = Handle(WinHttpOpenRequest(self.conn.0, w!("GET"), PCWSTR(self.object.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), self.flags)).ok()?;
-            WinHttpSendRequest(req.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(req.0, std::ptr::null_mut())?;
-
-            let mut status = 0u32;
-            let mut len = size_of::<u32>() as u32;
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some(&mut status as *mut u32 as *mut _),
-                &mut len,
-                std::ptr::null_mut(),
-            )?;
-            if status != 200 {
-                return Err(Error::new(E_FAIL, format!("HTTP {status}")));
+        let mut body = Vec::new();
+        loop {
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(req.0, &mut avail)?;
+            if avail == 0 {
+                break;
             }
-
-            let mut body = Vec::new();
-            loop {
-                let mut avail = 0u32;
-                WinHttpQueryDataAvailable(req.0, &mut avail)?;
-                if avail == 0 {
-                    break;
-                }
-                let start = body.len();
-                body.resize(start + avail as usize, 0);
-                let mut read = 0u32;
-                WinHttpReadData(req.0, body[start..].as_mut_ptr() as *mut _, avail, &mut read)?;
-                body.truncate(start + read as usize);
-            }
-            Ok(String::from_utf8_lossy(&body).into_owned())
+            let start = body.len();
+            body.resize(start + avail as usize, 0);
+            let mut read = 0u32;
+            WinHttpReadData(req.0, body[start..].as_mut_ptr() as *mut _, avail, &mut read)?;
+            body.truncate(start + read as usize);
         }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
-}
-
-/// GET `url`, reusing `client` across fetches and recreating it on error.
-fn fetch(client: &mut Option<Client>, url: &str) -> Result<String> {
-    if let Some(c) = client.as_ref() {
-        match c.get() {
-            Ok(body) => return Ok(body),
-            Err(_) => *client = None,
-        }
-    }
-    let c = Client::connect(url)?;
-    let res = c.get();
-    if res.is_ok() {
-        *client = Some(c);
-    }
-    res
 }
