@@ -1,6 +1,6 @@
 # Handoff: asciiwallpaper
 
-**Last updated:** 2026-11-27 on TS-Desktop (branch `main`, last commit `ad42164`)
+**Last updated:** 2026-11-27 on TS-Desktop (branch `photo-scene`, last commit `23dd228`)
 
 ## Goal
 A native Windows live wallpaper (Rust + Direct3D 11, behind the desktop icons) that draws ASCII
@@ -22,8 +22,8 @@ side is in good shape.
     `%APPDATA%\asciiwallpaper\config.json`; Start with Windows (HKCU Run key).
 - Cost: about 4-6 MB resident and 0-2% of one core at default sizes; small glyph sizes cost more
   (sphere about 7% of a core at 0.05). A photo scene about 0.2% at glyph size 0.2 / 24 fps.
-- Uncommitted: photo scene (new `src/photo.rs`, `refimage/`, config/main/ui wiring, README) and
-  this file. Owner's saved config may still say `"scene": "flower"` (gone; falls back to clock).
+- All committed on branch `photo-scene` (not yet merged into `main`). Owner's saved config may
+  still say `"scene": "flower"` (gone; falls back to clock): pick a photo and Apply.
 - Not synced: `target/` (rebuild with cargo). The owner's config lives in `%APPDATA%`, per machine.
 
 ## Open / next
