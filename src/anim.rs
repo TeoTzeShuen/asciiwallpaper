@@ -85,7 +85,12 @@ impl Anim {
                 c.ch[i] = cell.ch;
                 c.fg[i] = rgba(cell.fg.unwrap_or(fg));
                 if let Some(b) = cell.bg {
-                    c.bg[i] = rgba(b);
+                    let rgba_b = rgba(b);
+                    if c.bg[i] != rgba_b {
+                        c.bg[i] = rgba_b;
+                        c.bg_tag = 0;
+                        c.bg_dirty = true;
+                    }
                 }
             }
         }

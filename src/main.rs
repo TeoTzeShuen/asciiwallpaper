@@ -24,7 +24,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Console::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
@@ -122,8 +122,22 @@ struct Screen {
     cells: render::Cells,
     /// Text layer (the usage overlay), in its own cell size.
     text: render::Cells,
+    /// Last `Feed::generation` drawn into `text` (`None` = needs rebuild when a feed is active).
+    text_gen: Option<u64>,
+    /// Whether `text` must be uploaded on the next draw (true initially to clear the GPU texture).
+    text_dirty: bool,
     /// Text-layer rows above the taskbar (or the window bottom): the overlay sits above this.
     usable_rows: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cadence {
+    /// Redraw at `fps` (sphere, swaying photo, multi-frame animation).
+    Animated,
+    /// Redraw once a second (clock).
+    Second,
+    /// Draw once and only redraw when something changes (still photo, single-frame animation).
+    Still,
 }
 
 /// The running config plus what it needs loaded: animation frames and the usage feed.
@@ -157,12 +171,16 @@ impl Live {
         Ok(Live { cfg, anim, photo, feed })
     }
 
-    /// Animated scenes redraw at `fps`; the rest once a second (for the clock and the overlay).
-    fn animated(&self) -> bool {
+    fn cadence(&self) -> Cadence {
         match self.cfg.scene {
-            Scene::Clock => false,
-            Scene::Sphere | Scene::Photo => true,
-            Scene::Anim => self.anim.as_ref().is_some_and(|a| a.len() > 1),
+            Scene::Clock => Cadence::Second,
+            Scene::Sphere => Cadence::Animated,
+            Scene::Photo => {
+                if self.cfg.look.sway == 0.0 && self.cfg.look.wind == 0.0 { Cadence::Still } else { Cadence::Animated }
+            }
+            Scene::Anim => {
+                if self.anim.as_ref().is_some_and(|a| a.len() > 1) { Cadence::Animated } else { Cadence::Still }
+            }
         }
     }
 }
@@ -205,7 +223,10 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
         let mut first_frame = true;
         let mut last_sec = u16::MAX;
         let mut paused = false;
-        let mut next_poll = 0;
+        let mut next_poll = start;
+        let mut check_layout = true;
+        let mut dirty = true;
+        let mut drawn_feed_gen = None;
         let result = 'main: loop {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -238,67 +259,75 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                             // Rebuild the windows (the layout may have changed) and redraw now.
                             destroy_screens(&mut screens);
                             rects.clear();
+                            check_layout = true;
+                            dirty = true;
                             last_sec = u16::MAX;
                             next_frame = Instant::now();
                         }
                     }
                 }
             }
+            if ui::take_display_changed() {
+                check_layout = true;
+            }
 
-            let tick = GetTickCount64();
-            if tick >= next_poll {
-                next_poll = tick + PAUSE_POLL_MS;
+            let now = Instant::now();
+            if now >= next_poll {
+                next_poll = now + Duration::from_millis(PAUSE_POLL_MS);
+                check_layout = true; // fallback in case a display or work-area change was missed
                 let p = should_pause();
                 if p != paused {
                     log!("{}", if p { "paused" } else { "resumed" });
                     paused = p;
-                    last_sec = u16::MAX; // redraw immediately on resume
-                    next_frame = Instant::now();
+                    if !paused {
+                        dirty = true; // redraw immediately on resume
+                        last_sec = u16::MAX;
+                        next_frame = now;
+                    }
                 }
             }
 
-            let t = GetLocalTime();
-            let now = Instant::now();
-            let animated = live.animated();
-            let due = if animated { now >= next_frame } else { t.wSecond != last_sec };
-            if !paused && due {
-                // Rebuild the windows whenever the monitor layout changes (and on the first tick).
-                let new_rects = target_rects(parent, live.cfg.layout);
-                if new_rects != rects {
-                    destroy_screens(&mut screens);
-                    rects = new_rects;
-                    log!("layout: {:?}", rects.iter().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)).collect::<Vec<_>>());
-                    for rc in &rects {
-                        match create_screen(&gpu, parent, insert_after, hinst, rc) {
-                            Ok(s) => screens.push(s),
-                            Err(e) => break 'main Err(e),
-                        }
+            if !paused && check_layout {
+                check_layout = false;
+                match sync_layout(&gpu, parent, insert_after, hinst, live.cfg.layout, &mut rects, &mut screens) {
+                    Ok(true) => {
+                        dirty = true;
+                        next_frame = now;
                     }
+                    Ok(false) => {}
+                    Err(e) => break 'main Err(e),
                 }
+            }
+
+            let feed_gen = live.feed.as_ref().map(|f| f.lock().unwrap().generation);
+            if feed_gen != drawn_feed_gen {
+                dirty = true;
+            }
+
+            let t = GetLocalTime();
+            let cadence = live.cadence();
+            let due = match cadence {
+                Cadence::Animated => now >= next_frame,
+                Cadence::Second => t.wSecond != last_sec || dirty,
+                Cadence::Still => dirty,
+            };
+            if !paused && due {
                 let secs = (now - start).as_secs_f32();
-                let (bg, fps) = (live.cfg.bg, live.cfg.fps);
                 for s in &mut screens {
-                    match live.cfg.scene {
-                        Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
-                        Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
-                        Scene::Photo => {
-                            if let Some(p) = &live.photo {
-                                p.draw(&mut s.cells, gpu.cell, secs, bg, (s.usable_rows * gpu.text_cell.1 as i32) as f32);
-                            }
-                        }
-                        Scene::Anim => {
-                            if let Some(a) = &live.anim {
-                                a.draw(&mut s.cells, secs, fps, ANIM_FG, bg);
-                            }
-                        }
+                    draw_scene(&live, s, &gpu, t, secs);
+                    if let Some(feed) = &live.feed
+                        && s.text_gen != feed_gen
+                    {
+                        let f = feed.lock().unwrap();
+                        s.text.ch.fill(b' ');
+                        scene::usage(&mut s.text, &f, PAD_COLS, s.usable_rows - PAD_ROWS);
+                        s.text_gen = Some(f.generation);
+                        s.text_dirty = true;
                     }
-                    s.text.ch.fill(b' ');
-                    if let Some(feed) = &live.feed {
-                        scene::usage(&mut s.text, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
-                    }
-                    if let Err(e) = s.view.draw(&gpu, &mut s.cells, &s.text) {
+                    if let Err(e) = s.view.draw(&gpu, &mut s.cells, &s.text, s.text_dirty) {
                         break 'main Err(e);
                     }
+                    s.text_dirty = false;
                 }
                 if first_frame {
                     // Startup (driver init, shader compile) touched far more pages than the
@@ -306,20 +335,24 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                     first_frame = false;
                     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 }
+                dirty = false;
+                drawn_feed_gen = feed_gen;
                 last_sec = t.wSecond;
-                // Keep a steady cadence; if we fell behind (e.g. after a stall), don't try to catch up.
-                next_frame = (next_frame + Duration::from_secs(1) / fps).max(now);
+                if cadence == Cadence::Animated {
+                    // Keep a steady cadence; if we fell behind (e.g. after a stall), don't try to catch up.
+                    next_frame = (next_frame + Duration::from_secs(1) / live.cfg.fps).max(now);
+                }
             }
 
             // Sleep until the next frame (or the next pause poll), waking for messages.
-            let wait = if paused {
-                Duration::from_millis(PAUSE_POLL_MS)
-            } else if animated {
+            let wait = if paused || cadence == Cadence::Still {
+                next_poll.saturating_duration_since(Instant::now())
+            } else if cadence == Cadence::Animated {
                 next_frame.saturating_duration_since(Instant::now())
             } else {
                 Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64)
             };
-            let due_time = -((wait.as_nanos() / 100) as i64); // negative = relative, in 100 ns units
+            let due_time = -(wait.as_nanos().div_ceil(100) as i64); // negative = relative, in 100 ns units
             if let Err(e) = SetWaitableTimer(timer, &due_time, 0, None, None, false) {
                 break Err(e);
             }
@@ -394,6 +427,60 @@ fn monitor_rects() -> Vec<RECT> {
     v
 }
 
+/// Render the active scene into `s.cells`. Kept out of `run()` so cold event-loop code does not
+/// perturb the inner loops' register allocation under LTO.
+#[inline(never)]
+fn draw_scene(live: &Live, s: &mut Screen, gpu: &render::Gpu, t: SYSTEMTIME, secs: f32) {
+    let (bg, fps) = (live.cfg.bg, live.cfg.fps);
+    match live.cfg.scene {
+        Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
+        Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
+        Scene::Photo => {
+            if let Some(p) = &live.photo {
+                p.draw(&mut s.cells, gpu.cell, secs, bg, (s.usable_rows * gpu.text_cell.1 as i32) as f32);
+            }
+        }
+        Scene::Anim => {
+            if let Some(a) = &live.anim {
+                a.draw(&mut s.cells, secs, fps, ANIM_FG, bg);
+            }
+        }
+    }
+}
+
+/// Re-check monitor rects and taskbar overlap; rebuild screens if rects changed.
+/// Returns true if anything changed and a redraw is needed.
+unsafe fn sync_layout(
+    gpu: &render::Gpu,
+    parent: HWND,
+    insert_after: Option<HWND>,
+    hinst: HINSTANCE,
+    layout: Layout,
+    rects: &mut Vec<RECT>,
+    screens: &mut Vec<Screen>,
+) -> Result<bool> {
+    let new_rects = target_rects(parent, layout);
+    if new_rects != *rects {
+        destroy_screens(screens);
+        *rects = new_rects;
+        log!("layout: {:?}", rects.iter().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)).collect::<Vec<_>>());
+        for rc in rects.iter() {
+            screens.push(unsafe { create_screen(gpu, parent, insert_after, hinst, rc)? });
+        }
+        return Ok(true);
+    }
+    let mut changed = false;
+    for (s, rc) in screens.iter_mut().zip(rects.iter()) {
+        let rows = usable_rows(parent, rc, gpu.text_cell.1);
+        if rows != s.usable_rows {
+            s.usable_rows = rows;
+            s.text_gen = None;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HWND>, hinst: HINSTANCE, rc: &RECT) -> Result<Screen> {
     unsafe {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
@@ -411,8 +498,13 @@ unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HW
         let cells = render::Cells::new(view.cols, view.rows);
         let text = render::Cells::new(view.text_cols, view.text_rows);
         let usable_rows = (h - taskbar_overlap(parent, rc)) / gpu.text_cell.1 as i32;
-        Ok(Screen { hwnd, view, cells, text, usable_rows })
+        Ok(Screen { hwnd, view, cells, text, text_gen: None, text_dirty: true, usable_rows })
     }
+}
+
+fn usable_rows(parent: HWND, rc: &RECT, text_cell_h: u32) -> i32 {
+    let parent = (!PREVIEW.load(Ordering::Relaxed)).then_some(parent);
+    (rc.bottom - rc.top - taskbar_overlap(parent, rc)) / text_cell_h as i32
 }
 
 /// Pixels at the bottom of `rc` (parent client coordinates; screen if no parent) covered by the taskbar or other

@@ -73,6 +73,8 @@ struct Ui {
     /// The config the window shows when it opens.
     current: Config,
     requests: Vec<Request>,
+    /// Set on WM_DISPLAYCHANGE / WM_SETTINGCHANGE so the main loop re-checks monitors and work areas.
+    display_changed: bool,
 }
 
 thread_local! {
@@ -137,6 +139,11 @@ pub fn take_requests() -> Vec<Request> {
     ui(|u| std::mem::take(&mut u.requests))
 }
 
+/// True if a display or work-area change message arrived since the last call.
+pub fn take_display_changed() -> bool {
+    ui(|u| std::mem::take(&mut u.display_changed))
+}
+
 /// The config the window shows next time it opens (the one now running).
 pub fn set_current(c: Config) {
     ui(|u| u.current = c);
@@ -192,6 +199,10 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_OPEN_SETTINGS => {
             open_settings();
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            ui(|u| u.display_changed = true);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

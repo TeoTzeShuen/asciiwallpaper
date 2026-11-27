@@ -85,9 +85,13 @@ impl Cells {
     pub fn fill(&mut self, ch: u8, fg: Rgb, bg: Rgb) {
         self.ch.fill(ch);
         self.fg.fill(rgba(fg));
-        self.bg.fill(rgba(bg));
-        self.bg_dirty = true;
-        self.bg_tag = 0;
+        // Tag matches Photo::draw's solid-background tag, so unchanged backgrounds skip upload.
+        let tag = 2 << 32 | u64::from(bg[0]) << 16 | u64::from(bg[1]) << 8 | u64::from(bg[2]);
+        if self.bg_tag != tag {
+            self.bg.fill(rgba(bg));
+            self.bg_tag = tag;
+            self.bg_dirty = true;
+        }
     }
 
     /// Set one cell's glyph and text colour; out-of-range positions are ignored.
@@ -270,15 +274,17 @@ impl View {
         }
     }
 
-    /// Upload the scene grid (`cols` x `rows`) and the text layer (`text_cols` x `text_rows`;
-    /// only its glyphs and text colours are used), draw, Present.
+    /// Upload the scene grid (`cols` x `rows`) and, when `text_dirty` is set, the text layer
+    /// (`text_cols` x `text_rows`; only its glyphs and text colours are used), draw, Present.
     /// Errors (e.g. device removed) are returned to the caller.
-    pub fn draw(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells) -> Result<()> {
+    pub fn draw(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells, text_dirty: bool) -> Result<()> {
         unsafe {
             let ctx = &gpu.ctx;
             let [(ch, ch_srv), (fg, fg_srv), (bg, bg_srv), (tch, tch_srv), (tfg, tfg_srv)] = &self.tex;
-            ctx.UpdateSubresource(tch, 0, None, text.ch.as_ptr() as *const c_void, self.text_cols, 0);
-            ctx.UpdateSubresource(tfg, 0, None, text.fg.as_ptr() as *const c_void, self.text_cols * 4, 0);
+            if text_dirty {
+                ctx.UpdateSubresource(tch, 0, None, text.ch.as_ptr() as *const c_void, self.text_cols, 0);
+                ctx.UpdateSubresource(tfg, 0, None, text.fg.as_ptr() as *const c_void, self.text_cols * 4, 0);
+            }
             ctx.UpdateSubresource(ch, 0, None, cells.ch.as_ptr() as *const c_void, self.cols, 0);
             ctx.UpdateSubresource(fg, 0, None, cells.fg.as_ptr() as *const c_void, self.cols * 4, 0);
             if cells.bg_dirty {

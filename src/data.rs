@@ -8,6 +8,7 @@ use windows::core::*;
 
 /// One account's usage, from an object like
 /// `{"weekly_used": 88.0, "weekly_pace": 98.7, "five_hour_used": 0.0, "weekly_reset_in_h": 2.2}`.
+#[derive(PartialEq)]
 pub struct Usage {
     pub name: String,
     pub weekly: f64,
@@ -21,6 +22,8 @@ pub struct Usage {
 pub struct Feed {
     pub usage: Vec<Usage>,
     pub error: Option<String>,
+    /// Incremented whenever the displayed data changes, so the text layer is only rebuilt then.
+    pub generation: u64,
 }
 
 /// Start a thread that fetches `url` now and then every `interval`. The thread ends after
@@ -35,12 +38,18 @@ pub fn spawn(url: String, interval: Duration) -> Arc<Mutex<Feed>> {
             let mut f = out.lock().unwrap();
             match result {
                 Ok(usage) => {
-                    f.usage = usage;
-                    f.error = None;
+                    if f.usage != usage || f.error.is_some() {
+                        f.usage = usage;
+                        f.error = None;
+                        f.generation += 1;
+                    }
                 }
                 Err(e) => {
                     crate::log!("data: {e}");
-                    f.error = Some(e);
+                    if f.error.as_deref() != Some(e.as_str()) {
+                        f.error = Some(e);
+                        f.generation += 1;
+                    }
                 }
             }
             drop(f);
