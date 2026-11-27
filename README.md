@@ -1,6 +1,6 @@
 # asciiwallpaper
 
-A tiny native Windows live wallpaper: an ASCII big-digit clock (`HH:MM:SS`) rendered with
+A tiny native Windows live wallpaper: ASCII scenes (a big-digit clock, a spinning sphere) rendered with
 Direct3D 11 behind the desktop icons. Written in Rust with only the `windows` crate. The
 aim is to use far less than browser-based wallpapers: it redraws once a second, sleeps in
 between, and pauses while a fullscreen app is in front.
@@ -23,6 +23,44 @@ cargo run                                    # debug build, logs to the current 
 ```
 
 Only one instance runs at a time; a second launch exits straight away.
+
+### Scene
+
+| Flag | Result |
+|---|---|
+| *(none)* or `--scene clock` | Big-digit `HH:MM:SS` clock. Redraws once a second. |
+| `--scene sphere` | A shaded ASCII sphere spinning on a tilted axis, with a soft glow behind it. Redraws at 15 fps by default (about 1% of one CPU core). |
+
+`--fps N` sets the frame rate of animated scenes, from 1 to 30 (default 15). CPU use scales
+roughly with it. It has no effect on the clock, which always redraws once a second.
+
+Tuning constants (sphere size, light direction, spin speed, glow) are at the top of the
+sphere section in `src/scene.rs`.
+
+### Usage overlay
+
+`--data URL` fetches a JSON document over HTTP(S) once a minute and shows usage in the
+bottom-left corner, above the taskbar. Every top-level member with a numeric `weekly_used`
+becomes one line:
+
+```json
+{"claude": {"weekly_used": 88.0, "weekly_pace": 98.7, "five_hour_used": 0.0, "weekly_reset_in_h": 2.2}}
+```
+
+```
+claude [#################-|]  88%  pace  99%  5h   0%  reset 2.2h
+```
+
+`#` is weekly usage and `|` marks the pace. The bar is green at or under pace and amber
+over it. If a fetch fails, the last good data stays up with a red `usage (stale): <reason>`
+line above it. The fetch runs on its own thread with WinHTTP and 5 s timeouts, so a slow
+server never stalls drawing.
+
+### Preview
+
+`--preview` draws in a normal topmost window instead of behind the desktop icons, which is
+handy for trying out scenes when the desktop is covered. Combine it with `--monitor N`, and
+stop it with `--quit` as usual.
 
 ### Layout
 
@@ -62,17 +100,21 @@ Settings).
   behind the icons. Span uses one child window over the parent's client area (all monitors);
   `--monitor` and `--mirror` use one child window per monitor, each with its own swapchain
   on a shared D3D11 device.
-- **Rendering**: a GDI-rasterised Consolas atlas (16x8 glyphs, R8) and an R8_UINT grid
-  texture (one ASCII byte per cell). One fullscreen triangle, and the pixel shader maps
-  pixel → cell → glyph → atlas texel. Each frame is a grid upload, one draw and `Present`.
-- **Pacing**: `MsgWaitForMultipleObjects` sleeps until the next wall-clock second, so there is
-  exactly one frame per second.
+- **Rendering**: a GDI-rasterised Consolas atlas (16x8 glyphs, R8) and three small grid
+  textures per window: glyph (one ASCII byte per cell), text colour and background colour
+  (RGBA8 per cell). One fullscreen triangle, and the pixel shader maps
+  pixel → cell → glyph → atlas texel. Background colours are sampled bilinearly, so they
+  blend into smooth gradients between cells. Each frame is three small uploads, one draw
+  and `Present`.
+- **Pacing**: a high-resolution waitable timer (with `MsgWaitForMultipleObjects`) wakes the
+  program for the next frame: the next wall-clock second for the clock, every 1/fps s for
+  animated scenes.
 - **Pause**: every 2 s it checks `SHQueryUserNotificationState`. It stops rendering for
   fullscreen apps and games, presentation mode, the lock screen and the screensaver.
 - **Memory**: after the first frame the startup pages are released (`SetProcessWorkingSetSize`).
   Most of the remaining private commit is the GPU driver's own allocations.
 
-Constants (font size, colours, poll interval) are at the top of `src/main.rs`.
+Constants (font size, clock colour, frame rate, poll interval) are at the top of `src/main.rs`.
 
 ## Known limitations
 

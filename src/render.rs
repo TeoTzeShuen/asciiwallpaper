@@ -1,8 +1,10 @@
 //! Direct3D 11 character-grid renderer.
 //!
-//! One R8 glyph atlas (16x8 cells, ASCII 0..127) rasterised once with GDI, one R8_UINT
-//! grid texture (one byte per cell = ASCII code), and one fullscreen triangle whose pixel
-//! shader maps pixel -> cell -> glyph -> atlas texel. No vertex/index/constant buffers.
+//! One R8 glyph atlas (16x8 cells, ASCII 0..127) rasterised once with GDI, and per view three
+//! small grid textures: glyph (R8_UINT), text colour and background colour (RGBA8). One
+//! fullscreen triangle whose pixel shader maps pixel -> cell -> glyph -> atlas texel. The
+//! background is sampled bilinearly, so per-cell background colours blend into smooth
+//! gradients. No vertex/index/constant buffers.
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
@@ -15,8 +17,11 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
 
 const SHADER: &str = r#"
-Texture2D<uint>  grid  : register(t0);
-Texture2D<float> atlas : register(t1);
+Texture2D<uint>   grid  : register(t0);
+Texture2D<float>  atlas : register(t1);
+Texture2D<float4> fgtex : register(t2);
+Texture2D<float4> bgtex : register(t3);
+SamplerState      lin   : register(s0);
 
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 t = float2((id << 1) & 2, id & 2);
@@ -28,9 +33,50 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     uint2 c = p / CELL;
     uint g = grid.Load(int3(c, 0));
     float a = atlas.Load(int3(uint2(g % 16, g / 16) * CELL + p - c * CELL, 0));
-    return lerp(BG, FG, a);
+    uint w, h;
+    grid.GetDimensions(w, h);
+    float3 bg = bgtex.SampleLevel(lin, pos.xy / float2(uint2(w, h) * CELL), 0).rgb;
+    return float4(lerp(bg, fgtex.Load(int3(c, 0)).rgb, a), 1);
 }
 "#;
+
+pub type Rgb = [u8; 3];
+
+/// CPU-side grid: glyph (ASCII byte), text colour and background colour for every cell.
+pub struct Cells {
+    pub cols: u32,
+    pub rows: u32,
+    pub ch: Vec<u8>,
+    /// RGBA, alpha unused (the texture format wants 4 bytes).
+    pub fg: Vec<[u8; 4]>,
+    pub bg: Vec<[u8; 4]>,
+}
+
+impl Cells {
+    pub fn new(cols: u32, rows: u32) -> Self {
+        let n = (cols * rows) as usize;
+        Cells { cols, rows, ch: vec![b' '; n], fg: vec![[0; 4]; n], bg: vec![[0; 4]; n] }
+    }
+
+    pub fn fill(&mut self, ch: u8, fg: Rgb, bg: Rgb) {
+        self.ch.fill(ch);
+        self.fg.fill(rgba(fg));
+        self.bg.fill(rgba(bg));
+    }
+
+    /// Set one cell's glyph and text colour; out-of-range positions are ignored.
+    pub fn put(&mut self, x: i32, y: i32, ch: u8, fg: Rgb) {
+        if (0..self.cols as i32).contains(&x) && (0..self.rows as i32).contains(&y) {
+            let i = (y as u32 * self.cols + x as u32) as usize;
+            self.ch[i] = ch;
+            self.fg[i] = rgba(fg);
+        }
+    }
+}
+
+pub fn rgba([r, g, b]: Rgb) -> [u8; 4] {
+    [r, g, b, 255]
+}
 
 /// Shared GPU state: device, shaders and glyph atlas. One per process.
 pub struct Gpu {
@@ -46,8 +92,8 @@ pub struct Gpu {
 pub struct View {
     swapchain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
-    grid: ID3D11Texture2D,
-    grid_srv: Option<ID3D11ShaderResourceView>,
+    /// Glyph, text colour and background colour textures, with their views.
+    tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 3],
     width: u32,
     height: u32,
     /// Grid size in cells (covers the whole window).
@@ -56,7 +102,7 @@ pub struct View {
 }
 
 impl Gpu {
-    pub fn new(font_px: i32, fg: [f32; 3], bg: [f32; 3]) -> Result<Self> {
+    pub fn new(font_px: i32) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
@@ -102,12 +148,7 @@ impl Gpu {
             device.CreateShaderResourceView(&atlas_tex.unwrap(), None, Some(&mut atlas))?;
 
             // Shaders (constants baked into the source, so no constant buffer).
-            let src = format!(
-                "static const uint2 CELL = uint2({cw}, {ch});\n\
-                 static const float4 FG = float4({}, {}, {}, 1);\n\
-                 static const float4 BG = float4({}, {}, {}, 1);\n{SHADER}",
-                fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-            );
+            let src = format!("static const uint2 CELL = uint2({cw}, {ch});\n{SHADER}");
             let vs_code = compile(&src, s!("vs"), s!("vs_4_0"))?;
             let ps_code = compile(&src, s!("ps"), s!("ps_4_0"))?;
             let mut vs = None;
@@ -117,6 +158,18 @@ impl Gpu {
             ctx.VSSetShader(vs.as_ref(), None);
             ctx.PSSetShader(ps.as_ref(), None);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+            ctx.PSSetSamplers(0, Some(&[sampler]));
 
             Ok(Gpu { device, ctx, factory, atlas, cell: (cw, ch) })
         }
@@ -153,34 +206,26 @@ impl View {
             gpu.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
 
             let (cols, rows) = (width.div_ceil(gpu.cell.0), height.div_ceil(gpu.cell.1));
-            let grid_desc = D3D11_TEXTURE2D_DESC {
-                Width: cols,
-                Height: rows,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8_UINT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            };
-            let mut grid = None;
-            gpu.device.CreateTexture2D(&grid_desc, None, Some(&mut grid))?;
-            let grid = grid.unwrap();
-            let mut grid_srv = None;
-            gpu.device.CreateShaderResourceView(&grid, None, Some(&mut grid_srv))?;
+            let tex = [
+                grid_texture(gpu, cols, rows, DXGI_FORMAT_R8_UINT)?,
+                grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+                grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+            ];
 
-            Ok(View { swapchain, rtv, grid, grid_srv, width, height, cols, rows })
+            Ok(View { swapchain, rtv, tex, width, height, cols, rows })
         }
     }
 
-    /// Upload the grid (`cells.len() == cols * rows`, one ASCII byte per cell), draw, Present.
+    /// Upload the grid (sized `cols` x `rows` for this view), draw, Present.
     /// Errors (e.g. device removed) are returned to the caller.
-    pub fn draw(&self, gpu: &Gpu, cells: &[u8]) -> Result<()> {
+    pub fn draw(&self, gpu: &Gpu, cells: &Cells) -> Result<()> {
         unsafe {
             let ctx = &gpu.ctx;
-            ctx.UpdateSubresource(&self.grid, 0, None, cells.as_ptr() as *const c_void, self.cols, 0);
-            ctx.PSSetShaderResources(0, Some(&[self.grid_srv.clone(), gpu.atlas.clone()]));
+            let [(ch, ch_srv), (fg, fg_srv), (bg, bg_srv)] = &self.tex;
+            ctx.UpdateSubresource(ch, 0, None, cells.ch.as_ptr() as *const c_void, self.cols, 0);
+            ctx.UpdateSubresource(fg, 0, None, cells.fg.as_ptr() as *const c_void, self.cols * 4, 0);
+            ctx.UpdateSubresource(bg, 0, None, cells.bg.as_ptr() as *const c_void, self.cols * 4, 0);
+            ctx.PSSetShaderResources(0, Some(&[ch_srv.clone(), gpu.atlas.clone(), fg_srv.clone(), bg_srv.clone()]));
             // Flip-model Present unbinds the render target, so bind it every frame.
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -192,6 +237,29 @@ impl View {
             ctx.Draw(3, 0);
             self.swapchain.Present(1, DXGI_PRESENT(0)).ok()
         }
+    }
+}
+
+/// A `cols` x `rows` texture the CPU rewrites every frame, plus its shader view.
+fn grid_texture(gpu: &Gpu, cols: u32, rows: u32, format: DXGI_FORMAT) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: cols,
+        Height: rows,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let mut tex = None;
+        gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.unwrap();
+        let mut srv = None;
+        gpu.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+        Ok((tex, srv))
     }
 }
 

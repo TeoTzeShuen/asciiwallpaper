@@ -1,15 +1,19 @@
-//! asciiwallpaper: an ASCII digital clock rendered with Direct3D 11 behind the desktop icons.
+//! asciiwallpaper: ASCII scenes rendered with Direct3D 11 behind the desktop icons.
 //!
 //! Run `asciiwallpaper --quit` (or Ctrl+C with `--console`) to stop it.
 
 // Release builds have no console window; debug builds keep one for logging.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod data;
 mod render;
+mod scene;
 
+use render::Rgb;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MapWindowPoints};
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Console::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
@@ -20,9 +24,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const FONT_PX: i32 = 24; // glyph height at 96 DPI, scaled by the system DPI
-const FG: [f32; 3] = [0.25, 0.85, 0.35];
-const BG: [f32; 3] = [0.0, 0.0, 0.0]; // default; override with --bg RRGGBB
+const FG: Rgb = [64, 217, 89]; // clock text
+const BG: Rgb = [0, 0, 0]; // default; override with --bg RRGGBB
+/// Frame rate of animated scenes; override with --fps N (1..=MAX_FPS).
+const ANIM_FPS: u32 = 15;
+const MAX_FPS: u32 = 30;
 const PAUSE_POLL_MS: u64 = 2000;
+/// How often `--data` is fetched.
+const DATA_INTERVAL: Duration = Duration::from_secs(60);
+/// Overlay padding from the bottom-left corner of the usable area, in cells.
+const PAD_COLS: i32 = 2;
+const PAD_ROWS: i32 = 1;
 const QUIT_EVENT: PCWSTR = w!("Local\\AsciiWallpaperQuit");
 const CLASS: PCWSTR = w!("AsciiWallpaper");
 
@@ -31,24 +43,9 @@ macro_rules! log {
     ($($t:tt)*) => { eprintln!($($t)*) };
 }
 
-/// 5-row "big digit" font: 0-9 are 5 columns wide, ':' is 3.
-const DIGITS: [[&str; 5]; 11] = [
-    [" ### ", "#   #", "#   #", "#   #", " ### "],
-    ["  #  ", " ##  ", "  #  ", "  #  ", " ### "],
-    [" ### ", "#   #", "  ## ", " #   ", "#####"],
-    ["#### ", "    #", " ### ", "    #", "#### "],
-    ["#   #", "#   #", "#####", "    #", "    #"],
-    ["#####", "#    ", "#### ", "    #", "#### "],
-    [" ### ", "#    ", "#### ", "#   #", " ### "],
-    ["#####", "    #", "   # ", "  #  ", "  #  "],
-    [" ### ", "#   #", " ### ", "#   #", " ### "],
-    [" ### ", "#   #", " ####", "    #", " ### "],
-    ["   ", " # ", "   ", " # ", "   "],
-];
-const CLOCK_COLS: i32 = 6 * 5 + 2 * 3 + 7; // glyphs plus one blank column between them
-const CLOCK_ROWS: i32 = 5;
-
 static QUIT: AtomicIsize = AtomicIsize::new(0);
+/// `--preview`: draw in a topmost window instead of behind the desktop icons.
+static PREVIEW: AtomicBool = AtomicBool::new(false);
 /// Set while we destroy our own windows, so WM_DESTROY doesn't end the program.
 static OWN_DESTROY: AtomicBool = AtomicBool::new(false);
 
@@ -61,6 +58,54 @@ enum Layout {
     Monitor(usize),
     /// The same picture on every monitor.
     Mirror,
+}
+
+/// What to draw.
+#[derive(Clone, Copy, PartialEq)]
+enum Scene {
+    /// Big-digit clock; redraws once a second.
+    Clock,
+    /// Spinning shaded sphere; redraws at the animation frame rate.
+    Sphere,
+}
+
+/// Everything set from the command line.
+struct Opts {
+    layout: Layout,
+    scene: Scene,
+    bg: Rgb,
+    fps: u32,
+    /// `--data URL`: JSON endpoint for the usage overlay.
+    data: Option<String>,
+}
+
+fn parse_opts(args: &[String]) -> std::result::Result<Opts, String> {
+    Ok(Opts { layout: parse_layout(args)?, scene: parse_scene(args)?, bg: parse_bg(args)?, fps: parse_fps(args)?, data: parse_data(args)? })
+}
+
+fn parse_data(args: &[String]) -> std::result::Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| a == "--data") else { return Ok(None) };
+    match args.get(i + 1) {
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") => Ok(Some(u.clone())),
+        _ => Err("--data needs an http:// or https:// URL".into()),
+    }
+}
+
+fn parse_scene(args: &[String]) -> std::result::Result<Scene, String> {
+    let Some(i) = args.iter().position(|a| a == "--scene") else { return Ok(Scene::Clock) };
+    match args.get(i + 1).map(String::as_str) {
+        Some("clock") => Ok(Scene::Clock),
+        Some("sphere") => Ok(Scene::Sphere),
+        _ => Err("--scene needs one of: clock, sphere".into()),
+    }
+}
+
+fn parse_fps(args: &[String]) -> std::result::Result<u32, String> {
+    let Some(i) = args.iter().position(|a| a == "--fps") else { return Ok(ANIM_FPS) };
+    match args.get(i + 1).and_then(|n| n.parse().ok()) {
+        Some(n) if (1..=MAX_FPS).contains(&n) => Ok(n),
+        _ => Err(format!("--fps needs a number from 1 to {MAX_FPS}")),
+    }
 }
 
 fn parse_layout(args: &[String]) -> std::result::Result<Layout, String> {
@@ -76,12 +121,12 @@ fn parse_layout(args: &[String]) -> std::result::Result<Layout, String> {
     Ok(Layout::Span)
 }
 
-/// `--bg RRGGBB` (a leading `#` is allowed) as 0..1 floats; default `BG`.
-fn parse_bg(args: &[String]) -> std::result::Result<[f32; 3], String> {
+/// `--bg RRGGBB` (a leading `#` is allowed); default `BG`.
+fn parse_bg(args: &[String]) -> std::result::Result<Rgb, String> {
     let Some(i) = args.iter().position(|a| a == "--bg") else { return Ok(BG) };
     let hex = args.get(i + 1).map(|s| s.trim_start_matches('#')).unwrap_or("");
     match u32::from_str_radix(hex, 16) {
-        Ok(v) if hex.len() == 6 => Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8].map(|c| c as f32 / 255.0)),
+        Ok(v) if hex.len() == 6 => Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8]),
         _ => Err("--bg needs a hex colour like 102030".into()),
     }
 }
@@ -98,12 +143,13 @@ fn main() {
             }
             return;
         }
+        PREVIEW.store(args.iter().any(|a| a == "--preview"), Ordering::Relaxed);
         if args.iter().any(|a| a == "--console") {
             let _ = AllocConsole();
         }
-        let (layout, bg) = match (parse_layout(&args), parse_bg(&args)) {
-            (Ok(l), Ok(bg)) => (l, bg),
-            (Err(e), _) | (_, Err(e)) => {
+        let opts = match parse_opts(&args) {
+            Ok(o) => o,
+            Err(e) => {
                 log!("{e}");
                 return;
             }
@@ -118,10 +164,12 @@ fn main() {
         QUIT.store(quit.0 as isize, Ordering::Relaxed);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
 
-        if let Err(e) = run(quit, layout, bg) {
+        if let Err(e) = run(quit, opts) {
             log!("error: {e}");
         }
-        restore_wallpaper();
+        if !PREVIEW.load(Ordering::Relaxed) {
+            restore_wallpaper();
+        }
     }
 }
 
@@ -140,19 +188,33 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
 struct Screen {
     hwnd: HWND,
     view: render::View,
-    cells: Vec<u8>,
+    cells: render::Cells,
+    /// Rows above the taskbar (or the window bottom): the overlay sits above this.
+    usable_rows: i32,
 }
 
-unsafe fn run(quit: HANDLE, layout: Layout, bg: [f32; 3]) -> Result<()> {
+unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
+    let Opts { layout, scene, bg, fps, data } = opts;
     unsafe {
-        let (parent, insert_after) = find_desktop_parent()?;
+        // In preview, positions are plain screen coordinates (the desktop window's client area).
+        let (parent, insert_after) =
+            if PREVIEW.load(Ordering::Relaxed) { (GetDesktopWindow(), None) } else { find_desktop_parent()? };
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: CLASS, ..Default::default() });
 
         let dpi = GetDpiForSystem() as i32;
-        let gpu = render::Gpu::new(FONT_PX * dpi / 96, FG, bg)?;
+        let gpu = render::Gpu::new(FONT_PX * dpi / 96)?;
         let mut rects = Vec::new();
         let mut screens = Vec::new();
+        let feed = data.map(|url| data::spawn(url, DATA_INTERVAL));
+
+        // Plain wait timeouts are rounded to the ~15.6 ms system tick; a high-resolution
+        // waitable timer keeps animation frames evenly spaced (Windows 10 1803+).
+        let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+            .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))?;
+        let frame = Duration::from_secs(1) / fps;
+        let start = Instant::now();
+        let mut next_frame = start;
 
         let mut first_frame = true;
         let mut last_sec = u16::MAX;
@@ -175,11 +237,17 @@ unsafe fn run(quit: HANDLE, layout: Layout, bg: [f32; 3]) -> Result<()> {
                     log!("{}", if p { "paused" } else { "resumed" });
                     paused = p;
                     last_sec = u16::MAX; // redraw immediately on resume
+                    next_frame = Instant::now();
                 }
             }
 
             let t = GetLocalTime();
-            if !paused && t.wSecond != last_sec {
+            let now = Instant::now();
+            let due = match scene {
+                Scene::Clock => t.wSecond != last_sec,
+                Scene::Sphere => now >= next_frame,
+            };
+            if !paused && due {
                 // Rebuild the windows whenever the monitor layout changes (and on the first tick).
                 let new_rects = match target_rects(parent, layout) {
                     Ok(r) => r,
@@ -196,8 +264,15 @@ unsafe fn run(quit: HANDLE, layout: Layout, bg: [f32; 3]) -> Result<()> {
                         }
                     }
                 }
+                let secs = (now - start).as_secs_f32();
                 for s in &mut screens {
-                    draw_clock(&mut s.cells, s.view.cols as i32, s.view.rows as i32, t.wHour, t.wMinute, t.wSecond);
+                    match scene {
+                        Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
+                        Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
+                    }
+                    if let Some(feed) = &feed {
+                        scene::usage(&mut s.cells, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
+                    }
                     if let Err(e) = s.view.draw(&gpu, &s.cells) {
                         break 'main Err(e);
                     }
@@ -209,15 +284,29 @@ unsafe fn run(quit: HANDLE, layout: Layout, bg: [f32; 3]) -> Result<()> {
                     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 }
                 last_sec = t.wSecond;
+                // Keep a steady cadence; if we fell behind (e.g. after a stall), don't try to catch up.
+                next_frame = (next_frame + frame).max(now);
             }
 
-            // Sleep until the next second boundary (or the next pause poll), waking for messages.
-            let timeout = if paused { PAUSE_POLL_MS as u32 } else { 1001 - GetLocalTime().wMilliseconds as u32 };
-            if MsgWaitForMultipleObjects(Some(&[quit]), false, timeout, QS_ALLINPUT) == WAIT_OBJECT_0 {
+            // Sleep until the next frame (or the next pause poll), waking for messages.
+            let wait = if paused {
+                Duration::from_millis(PAUSE_POLL_MS)
+            } else {
+                match scene {
+                    Scene::Clock => Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64),
+                    Scene::Sphere => next_frame.saturating_duration_since(Instant::now()),
+                }
+            };
+            let due_time = -((wait.as_nanos() / 100) as i64); // negative = relative, in 100 ns units
+            if let Err(e) = SetWaitableTimer(timer, &due_time, 0, None, None, false) {
+                break Err(e);
+            }
+            if MsgWaitForMultipleObjects(Some(&[quit, timer]), false, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 {
                 break Ok(());
             }
         };
         destroy_screens(&mut screens);
+        let _ = CloseHandle(timer);
         result
     }
 }
@@ -261,17 +350,34 @@ fn monitor_rects() -> Vec<RECT> {
 unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HWND>, hinst: HINSTANCE, rc: &RECT) -> Result<Screen> {
     unsafe {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE, CLASS, w!("asciiwallpaper"), WS_CHILD | WS_VISIBLE,
-            rc.left, rc.top, w, h, Some(parent), None, Some(hinst), None,
-        )?;
+        let (ex, style, parent) = if PREVIEW.load(Ordering::Relaxed) {
+            (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP | WS_VISIBLE, None)
+        } else {
+            (WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE, Some(parent))
+        };
+        let hwnd = CreateWindowExW(ex, CLASS, w!("asciiwallpaper"), style, rc.left, rc.top, w, h, parent, None, Some(hinst), None)?;
         if let Some(after) = insert_after {
             // 24H2+ layout: sit inside Progman directly below the icon view.
             SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
         }
         let view = render::View::new(gpu, hwnd, w as u32, h as u32)?;
-        let cells = vec![0u8; (view.cols * view.rows) as usize];
-        Ok(Screen { hwnd, view, cells })
+        let cells = render::Cells::new(view.cols, view.rows);
+        let usable_rows = (h - taskbar_overlap(parent, rc)) / gpu.cell.1 as i32;
+        Ok(Screen { hwnd, view, cells, usable_rows })
+    }
+}
+
+/// Pixels at the bottom of `rc` (parent client coordinates; screen if no parent) covered by the taskbar or other
+/// docked bars, measured on the monitor holding its bottom-left corner.
+fn taskbar_overlap(parent: Option<HWND>, rc: &RECT) -> i32 {
+    unsafe {
+        let mut pt = [POINT { x: rc.left, y: rc.bottom - 1 }];
+        MapWindowPoints(parent, None, &mut pt);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromPoint(pt[0], MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return 0;
+        }
+        (pt[0].y + 1 - mi.rcWork.bottom).max(0)
     }
 }
 
@@ -349,28 +455,6 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     (rc.right - rc.left, rc.bottom - rc.top)
-}
-
-/// Clear the grid and draw the clock centred in it.
-fn draw_clock(cells: &mut [u8], cols: i32, rows: i32, h: u16, m: u16, s: u16) {
-    cells.fill(0);
-    let (x0, y0) = (((cols - CLOCK_COLS) / 2).max(0), ((rows - CLOCK_ROWS) / 2).max(0));
-    let glyphs = [h / 10, h % 10, 10, m / 10, m % 10, 10, s / 10, s % 10];
-    let mut x = x0;
-    for g in glyphs {
-        let pattern = &DIGITS[g as usize];
-        for (dy, row) in pattern.iter().enumerate() {
-            for (dx, ch) in row.bytes().enumerate() {
-                let (cx, cy) = (x + dx as i32, y0 + dy as i32);
-                if let Some(cell) = cells.get_mut((cy * cols + cx) as usize)
-                    && cx < cols
-                {
-                    *cell = ch;
-                }
-            }
-        }
-        x += pattern[0].len() as i32 + 1;
-    }
 }
 
 /// True when a fullscreen app/game, presentation mode, lock screen or screensaver is up.
