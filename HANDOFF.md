@@ -1,71 +1,82 @@
 # Handoff: asciiwallpaper
 
-**Last updated:** 2026-11-27 on TS-Desktop (branch `main`, last commit `d9e2f37`)
+**Last updated:** 2026-11-28 on TS-Desktop (branch `main`, last commit: the handoff commit after `59e6541`)
 
 ## Goal
 A native Windows live wallpaper (Rust + Direct3D 11, behind the desktop icons) that draws ASCII
 scenes far more cheaply than Wallpaper Engine's web wallpapers. Design work is ongoing; the engine
-side is in good shape.
+side is in good shape and was just through a profiled performance pass.
 
 ## State now
 - Works, verified on this machine (Windows 11 26300, 2x 1920x1080, NVIDIA):
   - Desktop embedding (24H2+ Progman layout), clean exit restores the wallpaper.
-  - Scenes: big-digit clock, spinning shaded sphere, photo scene (`--scene photo`,
-    `--photo NAME|PATH`; images read at load time from the photo folder, default the nearest
-    `refimage/` above the exe; settings has a Photo list, Folder... and Rescan, plus Photo place
-    (size, x, y) and Photo look (darkness threshold, sway, wind); coloured ASCII, auto-cropped),
-    frame-file animations (`--anim`, ANSI colours).
-  - Layouts: span / mirror / one monitor. Per-cell colours, background colour, fps 1-30.
-  - Glyph size 0.01-1 (mipmapped atlas) and a separate text size for the usage overlay layer.
-  - Usage overlay from a JSON URL (WinHTTP thread, every 60 s), above the taskbar.
-  - Tray icon -> native settings window; Apply is live and saves to
-    `%APPDATA%\asciiwallpaper\config.json`; Start with Windows (HKCU Run key).
-- Cost: about 4-6 MB resident and 0-2% of one core at default sizes; small glyph sizes cost more
-  (sphere about 7% of a core at 0.05). A photo scene about 0.2% at glyph size 0.2 / 24 fps.
-- All committed on `main`. Owner's saved config may
-  still say `"scene": "flower"` (gone; falls back to clock): pick a photo and Apply.
-- Not synced: `target/` (rebuild with cargo). The owner's config lives in `%APPDATA%`, per machine.
+  - Scenes: big-digit clock, spinning shaded sphere, photo scene (`--scene photo`, `--photo NAME|PATH`,
+    photo folder default the nearest `refimage/` above the exe; settings: Photo list, Folder...,
+    Rescan, Photo place, Photo look), frame-file animations (`--anim`, ANSI colours).
+  - Layouts span / mirror / one monitor; per-cell colours, background colour, fps 1-30; glyph size
+    0.01-1 and a separate text size for the usage overlay (JSON URL, fetched every 60 s).
+  - Tray icon -> settings window; Apply is live and saves `%APPDATA%\asciiwallpaper\config.json`.
+- Performance pass merged 2026-11-28 (8 commits `a1b3541..59e6541`). Measured in CPU cycles
+  (process CPU *time* badly under-counts this app). Baseline -> now, Mcycles/s:
+  owner's photo setup 82 -> 54 (about 1.5% of a core), still photo 84 -> 1.6, sphere 0.25 55 -> 26,
+  sphere 0.05 188 -> 50, photo 0.05 343 -> 195, anim 35 -> 25, clock 3.1 -> 2.3. Resident set
+  about 4-10 MB; private ~56 MB is the NVIDIA driver floor. What changed:
+  - Still photo / one-frame anim draw once; usage text re-uploaded only when the feed changes;
+    monitor layout re-read on WM_DISPLAYCHANGE / WM_SETTINGCHANGE (+ 2 s poll fallback).
+  - Photo: wind noise hoisted to a 4x4 lattice per frame, skipped when wind is 0.
+  - Sphere: precomputed surface table + per-cell cache (0.4% of sphere cells differ by one glyph
+    step from the old per-cell noise; colours by at most 1/255).
+  - Glyph packed into the colour texture's alpha; shader skips blank cells.
+  - No timer at all while the display is off or the session is locked; no fetches while paused.
+  - Photo frees its full-res pixels after fitting; flat anim frames; text layer has no bg buffer.
+  - Mirror: identical screens copy the rendered back buffer (not exercised here: the two monitors
+    have different taskbar heights).
+  - Shaders precompiled by build.rs with fxc.exe (cell sizes in a constant buffer); no
+    d3dcompiler_47.dll at runtime; COM initialised only when a picker opens.
+- Nothing uncommitted. Not synced: `target/` (rebuild with cargo).
 
 ## Open / next
-1. Owner's call: should the big-digit clock follow Text size (readable at small glyph sizes) or
-   keep following Glyph size as now?
-2. More design work (owner drives this): scenes, colours, light angle on the sphere. Flower: a
-   procedural version was rejected as not photographic; now a photo scene. Owner to judge the
-   look; placement, darkness threshold and motion are now settings (`config::PhotoLook`,
-   table `LOOK_META`), the rest are constants at the top of `src/photo.rs`. The subject key
-   and foliage dimming are tuned for pink/white flowers on green; cut-out PNGs work best.
-3. Untested: pre-24H2 WorkerW path, a real mouse click on the tray icon (simulated message works),
-   the colour/file picker dialogs, live resolution change, slideshow/Spotlight wallpaper restore.
-4. Known limits: Explorer restart exits the program (no re-embed); pause is global across
-   monitors; display-scaling changes need a restart; non-ASCII in animations shows `?` (block
-   characters would need extra atlas glyphs); animation freezes while a picker dialog is open.
+1. Photo lookup-table experiment (agreed, not started): replace the per-cell `powf(0.7)` in
+   `Photo::draw` with (a) a plain table (tried: 0.013% glyph and 0.49% colour diffs, savings never
+   measured) and (b) an exact variant: glyph from 8 precomputed brightness thresholds, colour from
+   an interpolated table. Measure colour diff size and the savings on photo scenarios.
+2. Owner's call: should the big-digit clock follow Text size or keep following Glyph size?
+3. More design work (owner drives): scenes, colours, sphere light angle; photo look constants at
+   the top of `src/photo.rs`.
+4. Untested: real screen lock / display power-off / monitor hotplug (simulated or code-read only),
+   mirror copy path, pre-24H2 WorkerW path, real tray click, picker dialogs, live resolution change.
+5. Known limits: Explorer restart exits the program; pause is global across monitors; display
+   scaling changes need a restart; non-ASCII in animations shows `?`.
 
 ## Decisions and gotchas
-- Native app instead of a Wallpaper Engine web/scene wallpaper: Chromium costs hundreds of MB.
-  About 50 MB private commit is the NVIDIA driver floor for any D3D11 device, not ours.
-- Glyph scaling: GDI tiny fonts were tried first and dropped (integer sizes, wrong proportions,
-  floor ~2 px). Now one full-size atlas + mips; cells stay whole pixels, floor 1x2 px (~0.08).
-- Cell background is sampled bilinearly (smooth glow), so hard-edged per-cell backgrounds blur.
-- Testing on this machine: the owner uses the app, so their `config.json` exists. Back it up
-  before any test that presses Apply, and restore it after. Running a second copy opens the
-  first copy's settings; `--quit` stops whichever copy is running, including the owner's.
-- Use `--preview` (topmost window) to see output when the desktop is covered by windows.
-- Testing the settings window from PowerShell: find it with `FindWindowW(class, IntPtr.Zero)`;
-  click buttons with BM_CLICK. Cross-process GetWindowText returns empty for its controls.
-- Python patch scripts: don't embed Windows paths with `\a`, `\r` in normal strings (turned into
-  control characters twice). PowerShell P/Invoke: pass `[NullString]::Value`, not `$null`.
+- Native app, not a Wallpaper Engine web wallpaper: Chromium costs hundreds of MB.
+- Profiling: measure with `QueryProcessCycleTime`, not `TotalProcessorTime` (15.6 ms tick charging
+  reads 0% or 14% for the same scene). The usage fetch every 60 s makes single 20 s samples
+  bimodal (~51 vs ~58 Mcycles/s for the photo); compare 3+ interleaved runs. The profiling script
+  used in the pass lived in a temp folder and is not in the repo.
+- Rejected in the pass: keeping the WinHTTP session open between fetches (+1 MB working set for one
+  TLS handshake a minute); pausing behind maximized windows (would wrongly pause behind translucent
+  windows); replacing serde_json (binary size only).
+- Glyph scaling: one full-size atlas + mips; GDI tiny fonts were tried and dropped.
+- Testing on this machine: the owner uses the app, so back up `config.json` before any test that
+  presses Apply. Only one copy runs at a time: a second launch opens the first one's settings, and
+  `--quit` stops whichever copy is running. Use `--preview` to see output over windows.
+- Agent shells in Orca run on an isolated desktop where the wallpaper exits at once; run the app
+  from an Orca terminal (interactive desktop) instead.
+- Python patch scripts: no Windows paths with `\a`, `\r` in normal strings. PowerShell P/Invoke:
+  pass `[NullString]::Value`, not `$null`; PowerShell variables are case-insensitive (`$p` = `$P`).
 
 ## Run and test
-- Build: `cargo build --release` (no tests; check with `cargo clippy --release`, no warnings expected).
-- Run: `target\release\asciiwallpaper.exe` (uses saved settings; flags override for one run).
-- Debug logs: `cargo run -- <flags>` or the release exe with `--console`.
-- Stop: `target\release\asciiwallpaper.exe --quit` or Quit in the settings window.
+- Build: `cargo build --release` (needs the Windows SDK's `fxc.exe`; build.rs finds the newest under
+  `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64`). Check: `cargo clippy --release`, no warnings.
+- Run: `target\release\asciiwallpaper.exe` (saved settings; flags override for one run).
+- Debug logs: `cargo run -- <flags>` or the exe with `--console`. Stop: `--quit` or Quit in settings.
 - Convert video/GIF to frames: `python tools/video2ascii.py in.mp4 frames --color` (needs ffmpeg).
 
 ## Pointers
-- `src/main.rs`: startup, render loop, desktop embedding, applying settings.
-- `src/render.rs`: D3D11, atlas/mips, shader (scene layer + text layer).
-- `src/scene.rs`: clock, sphere, usage overlay. `src/photo.rs`: photo scene (folder, WIC
-  decode, auto-crop, sway). `src/anim.rs`: frame files and ANSI parsing.
-- `src/config.rs`: settings, config file, flags, autostart. `src/ui.rs`: tray and settings window.
-- `src/data.rs`: WinHTTP fetch and JSON parsing. `README.md`: user-facing docs for every flag.
+- `src/main.rs`: startup, render loop (cadence, timers, dormancy), embedding, applying settings.
+- `src/render.rs` + `src/shader.hlsl`: D3D11, atlas/mips, constant buffer, scene + text layers.
+- `src/scene.rs`: clock, sphere (surface table), usage overlay. `src/photo.rs`: photo scene.
+- `src/anim.rs`: frame files and ANSI parsing. `src/config.rs`: settings, flags, autostart.
+- `src/ui.rs`: tray, settings window, display/lock notifications. `src/data.rs`: WinHTTP fetch.
+- `build.rs`: manifest + shader compile. `README.md`: user-facing docs for every flag.
