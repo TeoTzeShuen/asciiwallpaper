@@ -24,6 +24,17 @@ cargo run                                    # debug build, logs to the current 
 
 Only one instance runs at a time; a second launch exits straight away.
 
+### Layout
+
+| Flag | Result |
+|---|---|
+| *(none)* or `--span` | One canvas across all monitors (32:9 on two 16:9 screens). The clock is centred on the whole canvas. |
+| `--monitor N` | Only monitor N (1 = leftmost, counting left to right). The other monitors keep the normal wallpaper. |
+| `--mirror` | Each monitor gets its own window with the same picture, centred on that monitor. |
+
+Layout changes (resolution, monitors added or removed) are picked up on the next tick. With
+`--monitor N`, if monitor N goes away the program exits and restores the wallpaper.
+
 ## Stop
 
 ```
@@ -42,7 +53,9 @@ Settings).
 - **Embedding**: sends `0x052C` to `Progman`. On Windows 11 24H2+ the icon view
   (`SHELLDLL_DefView`) is a child of Progman; our window becomes a child of Progman
   z-ordered just below it. On older builds it becomes a child of the top-level `WorkerW`
-  behind the icons. A single window covers the parent's client area (all monitors).
+  behind the icons. Span uses one child window over the parent's client area (all monitors);
+  `--monitor` and `--mirror` use one child window per monitor, each with its own swapchain
+  on a shared D3D11 device.
 - **Rendering**: a GDI-rasterised Consolas atlas (16x8 glyphs, R8) and an R8_UINT grid
   texture (one ASCII byte per cell). One fullscreen triangle, and the pixel shader maps
   pixel → cell → glyph → atlas texel. Each frame is a grid upload, one draw and `Present`.
@@ -66,4 +79,5 @@ Constants (font size, colours, poll interval) are at the top of `src/main.rs`.
 - Restoring re-applies the path from `SPI_GETDESKWALLPAPER`, which suits a static picture.
   Slideshow or Spotlight users may see the current image re-applied as a static one until
   the next change.
-- The clock is centred on the primary monitor. Other monitors show a black background.
+- In span mode on two side-by-side monitors, the centre of the canvas is the seam between
+  them, so the clock straddles the bezel.

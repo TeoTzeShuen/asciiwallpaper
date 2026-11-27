@@ -32,24 +32,31 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 "#;
 
-pub struct Renderer {
+/// Shared GPU state: device, shaders and glyph atlas. One per process.
+pub struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
+    factory: IDXGIFactory2,
     atlas: Option<ID3D11ShaderResourceView>,
-    grid: Option<ID3D11Texture2D>,
-    width: u32,
-    height: u32,
     /// Cell size in pixels.
     pub cell: (u32, u32),
+}
+
+/// One window's swapchain and character grid.
+pub struct View {
+    swapchain: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
+    grid: ID3D11Texture2D,
+    grid_srv: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
     /// Grid size in cells (covers the whole window).
     pub cols: u32,
     pub rows: u32,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, font_px: i32, fg: [f32; 3], bg: [f32; 3]) -> Result<Self> {
+impl Gpu {
+    pub fn new(font_px: i32, fg: [f32; 3], bg: [f32; 3]) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
@@ -69,29 +76,7 @@ impl Renderer {
             )?;
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
-
             let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                ..Default::default()
-            };
-            let swapchain = match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Flip model can be refused for some child windows; fall back to blt model.
-                    crate::log!("flip swapchain failed ({e}), falling back to DISCARD");
-                    desc.BufferCount = 1;
-                    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-                    factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?
-                }
-            };
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
 
             // Glyph atlas.
             let (cw, ch, pixels) = rasterise_atlas(font_px);
@@ -133,46 +118,44 @@ impl Renderer {
             ctx.PSSetShader(ps.as_ref(), None);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-            let mut r = Renderer {
-                device,
-                ctx,
-                swapchain,
-                rtv: None,
-                atlas,
-                grid: None,
-                width: 0,
-                height: 0,
-                cell: (cw, ch),
-                cols: 0,
-                rows: 0,
+            Ok(Gpu { device, ctx, factory, atlas, cell: (cw, ch) })
+        }
+    }
+}
+
+impl View {
+    pub fn new(gpu: &Gpu, hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
             };
-            r.create_size_dependent(width, height)?;
-            Ok(r)
-        }
-    }
+            let swapchain = match gpu.factory.CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Flip model can be refused for some child windows; fall back to blt model.
+                    crate::log!("flip swapchain failed ({e}), falling back to DISCARD");
+                    desc.BufferCount = 1;
+                    desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+                    gpu.factory.CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None)?
+                }
+            };
+            let _ = gpu.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
 
-    /// (Re)create the back-buffer view and the grid texture for a new window size.
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        unsafe {
-            self.rtv = None;
-            self.ctx.OMSetRenderTargets(None, None);
-            self.swapchain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-        }
-        self.create_size_dependent(width, height)
-    }
+            let back: ID3D11Texture2D = swapchain.GetBuffer(0)?;
+            let mut rtv = None;
+            gpu.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
 
-    fn create_size_dependent(&mut self, width: u32, height: u32) -> Result<()> {
-        unsafe {
-            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            self.device.CreateRenderTargetView(&back, None, Some(&mut self.rtv))?;
-
-            self.width = width;
-            self.height = height;
-            self.cols = width.div_ceil(self.cell.0);
-            self.rows = height.div_ceil(self.cell.1);
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.cols,
-                Height: self.rows,
+            let (cols, rows) = (width.div_ceil(gpu.cell.0), height.div_ceil(gpu.cell.1));
+            let grid_desc = D3D11_TEXTURE2D_DESC {
+                Width: cols,
+                Height: rows,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8_UINT,
@@ -181,34 +164,32 @@ impl Renderer {
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 ..Default::default()
             };
-            self.grid = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut self.grid))?;
+            let mut grid = None;
+            gpu.device.CreateTexture2D(&grid_desc, None, Some(&mut grid))?;
+            let grid = grid.unwrap();
             let mut grid_srv = None;
-            self.device.CreateShaderResourceView(self.grid.as_ref().unwrap(), None, Some(&mut grid_srv))?;
-            self.ctx.PSSetShaderResources(0, Some(&[grid_srv, self.atlas.clone()]));
-        }
-        Ok(())
-    }
+            gpu.device.CreateShaderResourceView(&grid, None, Some(&mut grid_srv))?;
 
-    /// Upload the whole grid: `cells.len() == cols * rows`, one ASCII byte per cell.
-    pub fn upload(&self, cells: &[u8]) {
-        unsafe {
-            self.ctx.UpdateSubresource(self.grid.as_ref().unwrap(), 0, None, cells.as_ptr() as *const c_void, self.cols, 0);
+            Ok(View { swapchain, rtv, grid, grid_srv, width, height, cols, rows })
         }
     }
 
-    /// One fullscreen draw and Present. Errors (e.g. device removed) are returned to the caller.
-    pub fn draw(&self) -> Result<()> {
+    /// Upload the grid (`cells.len() == cols * rows`, one ASCII byte per cell), draw, Present.
+    /// Errors (e.g. device removed) are returned to the caller.
+    pub fn draw(&self, gpu: &Gpu, cells: &[u8]) -> Result<()> {
         unsafe {
+            let ctx = &gpu.ctx;
+            ctx.UpdateSubresource(&self.grid, 0, None, cells.as_ptr() as *const c_void, self.cols, 0);
+            ctx.PSSetShaderResources(0, Some(&[self.grid_srv.clone(), gpu.atlas.clone()]));
             // Flip-model Present unbinds the render target, so bind it every frame.
-            self.ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
-            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.width as f32,
                 Height: self.height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.ctx.Draw(3, 0);
+            ctx.Draw(3, 0);
             self.swapchain.Present(1, DXGI_PRESENT(0)).ok()
         }
     }

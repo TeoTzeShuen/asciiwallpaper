@@ -7,9 +7,9 @@
 
 mod render;
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::MapWindowPoints;
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MapWindowPoints};
 use windows::Win32::System::Console::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
@@ -49,6 +49,32 @@ const CLOCK_COLS: i32 = 6 * 5 + 2 * 3 + 7; // glyphs plus one blank column betwe
 const CLOCK_ROWS: i32 = 5;
 
 static QUIT: AtomicIsize = AtomicIsize::new(0);
+/// Set while we destroy our own windows, so WM_DESTROY doesn't end the program.
+static OWN_DESTROY: AtomicBool = AtomicBool::new(false);
+
+/// Which part of the desktop to draw on.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// One canvas across all monitors (e.g. 32:9 over two 16:9 screens).
+    Span,
+    /// One monitor only (1 = leftmost); the others keep the normal wallpaper.
+    Monitor(usize),
+    /// The same picture on every monitor.
+    Mirror,
+}
+
+fn parse_layout(args: &[String]) -> std::result::Result<Layout, String> {
+    if let Some(i) = args.iter().position(|a| a == "--monitor") {
+        return match args.get(i + 1).and_then(|n| n.parse().ok()) {
+            Some(n) if n >= 1 => Ok(Layout::Monitor(n)),
+            _ => Err("--monitor needs a number: 1 = leftmost monitor".into()),
+        };
+    }
+    if args.iter().any(|a| a == "--mirror") {
+        return Ok(Layout::Mirror);
+    }
+    Ok(Layout::Span)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,6 +91,13 @@ fn main() {
         if args.iter().any(|a| a == "--console") {
             let _ = AllocConsole();
         }
+        let layout = match parse_layout(&args) {
+            Ok(l) => l,
+            Err(e) => {
+                log!("{e}");
+                return;
+            }
+        };
 
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let quit = CreateEventW(None, true, false, QUIT_EVENT).expect("CreateEvent");
@@ -75,7 +108,7 @@ fn main() {
         QUIT.store(quit.0 as isize, Ordering::Relaxed);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
 
-        if let Err(e) = run(quit) {
+        if let Err(e) = run(quit, layout) {
             log!("error: {e}");
         }
         restore_wallpaper();
@@ -93,27 +126,25 @@ unsafe extern "system" fn ctrl_handler(kind: u32) -> BOOL {
     TRUE
 }
 
-unsafe fn run(quit: HANDLE) -> Result<()> {
+/// One embedded child window with its own swapchain and character grid.
+struct Screen {
+    hwnd: HWND,
+    view: render::View,
+    cells: Vec<u8>,
+}
+
+unsafe fn run(quit: HANDLE, layout: Layout) -> Result<()> {
     unsafe {
         let (parent, insert_after) = find_desktop_parent()?;
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: CLASS, ..Default::default() });
-        let (mut w, mut h) = client_size(parent);
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE, CLASS, w!("asciiwallpaper"), WS_CHILD | WS_VISIBLE,
-            0, 0, w, h, Some(parent), None, Some(hinst), None,
-        )?;
-        if let Some(after) = insert_after {
-            // 24H2+ layout: sit inside Progman directly below the icon view.
-            SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
-        }
-        log!("window {hwnd:?} in parent {parent:?}, {w}x{h}");
 
         let dpi = GetDpiForSystem() as i32;
-        let mut r = render::Renderer::new(hwnd, w as u32, h as u32, FONT_PX * dpi / 96, FG, BG)?;
-        let mut cells = vec![0u8; (r.cols * r.rows) as usize];
-        let mut origin = clock_origin(parent, &r);
+        let gpu = render::Gpu::new(FONT_PX * dpi / 96, FG, BG)?;
+        let mut rects = Vec::new();
+        let mut screens = Vec::new();
 
+        let mut first_frame = true;
         let mut last_sec = u16::MAX;
         let mut paused = false;
         let mut next_poll = 0;
@@ -139,26 +170,32 @@ unsafe fn run(quit: HANDLE) -> Result<()> {
 
             let t = GetLocalTime();
             if !paused && t.wSecond != last_sec {
-                let (nw, nh) = client_size(parent);
-                if (nw, nh) != (w, h) {
-                    // Display layout changed: follow the parent's new size.
-                    (w, h) = (nw, nh);
-                    log!("resize {w}x{h}");
-                    let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    if let Err(e) = r.resize(w as u32, h as u32) {
-                        break Err(e);
+                // Rebuild the windows whenever the monitor layout changes (and on the first tick).
+                let new_rects = match target_rects(parent, layout) {
+                    Ok(r) => r,
+                    Err(e) => break Err(e),
+                };
+                if new_rects != rects {
+                    destroy_screens(&mut screens);
+                    rects = new_rects;
+                    log!("layout: {:?}", rects.iter().map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)).collect::<Vec<_>>());
+                    for rc in &rects {
+                        match create_screen(&gpu, parent, insert_after, hinst, rc) {
+                            Ok(s) => screens.push(s),
+                            Err(e) => break 'main Err(e),
+                        }
                     }
-                    cells = vec![0u8; (r.cols * r.rows) as usize];
-                    origin = clock_origin(parent, &r);
                 }
-                draw_clock(&mut cells, r.cols as i32, origin, t.wHour, t.wMinute, t.wSecond);
-                r.upload(&cells);
-                if let Err(e) = r.draw() {
-                    break Err(e);
+                for s in &mut screens {
+                    draw_clock(&mut s.cells, s.view.cols as i32, s.view.rows as i32, t.wHour, t.wMinute, t.wSecond);
+                    if let Err(e) = s.view.draw(&gpu, &s.cells) {
+                        break 'main Err(e);
+                    }
                 }
-                if last_sec == u16::MAX {
+                if first_frame {
                     // Startup (driver init, shader compile) touched far more pages than the
                     // steady state needs; hand them back. Only the few hot pages fault back in.
+                    first_frame = false;
                     let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 }
                 last_sec = t.wSecond;
@@ -170,9 +207,73 @@ unsafe fn run(quit: HANDLE) -> Result<()> {
                 break Ok(());
             }
         };
-        let _ = DestroyWindow(hwnd);
+        destroy_screens(&mut screens);
         result
     }
+}
+
+/// Where to draw, in the parent's client coordinates: one rect per window.
+fn target_rects(parent: HWND, layout: Layout) -> Result<Vec<RECT>> {
+    if let Layout::Span = layout {
+        let (w, h) = client_size(parent);
+        return Ok(vec![RECT { left: 0, top: 0, right: w, bottom: h }]);
+    }
+    let mut monitors = monitor_rects();
+    for rc in &mut monitors {
+        // Screen -> parent client coordinates (a RECT is two POINTs).
+        let mut pts = [POINT { x: rc.left, y: rc.top }, POINT { x: rc.right, y: rc.bottom }];
+        unsafe { MapWindowPoints(None, Some(parent), &mut pts) };
+        *rc = RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y };
+    }
+    match layout {
+        Layout::Monitor(n) => match monitors.get(n - 1) {
+            Some(rc) => Ok(vec![*rc]),
+            None => Err(Error::new(E_INVALIDARG, format!("monitor {n} not found ({} connected)", monitors.len()))),
+        },
+        _ => Ok(monitors),
+    }
+}
+
+/// All monitors in screen coordinates, sorted left to right.
+fn monitor_rects() -> Vec<RECT> {
+    unsafe extern "system" fn push(_: HMONITOR, _: HDC, rc: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<RECT>)).push(*rc) };
+        TRUE
+    }
+    let mut v: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(push), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.sort_by_key(|r| (r.left, r.top));
+    v
+}
+
+unsafe fn create_screen(gpu: &render::Gpu, parent: HWND, insert_after: Option<HWND>, hinst: HINSTANCE, rc: &RECT) -> Result<Screen> {
+    unsafe {
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE, CLASS, w!("asciiwallpaper"), WS_CHILD | WS_VISIBLE,
+            rc.left, rc.top, w, h, Some(parent), None, Some(hinst), None,
+        )?;
+        if let Some(after) = insert_after {
+            // 24H2+ layout: sit inside Progman directly below the icon view.
+            SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+        }
+        let view = render::View::new(gpu, hwnd, w as u32, h as u32)?;
+        let cells = vec![0u8; (view.cols * view.rows) as usize];
+        Ok(Screen { hwnd, view, cells })
+    }
+}
+
+fn destroy_screens(screens: &mut Vec<Screen>) {
+    OWN_DESTROY.store(true, Ordering::Relaxed);
+    for s in screens.drain(..) {
+        drop(s.view); // release the swapchain before its window goes
+        unsafe {
+            let _ = DestroyWindow(s.hwnd);
+        }
+    }
+    OWN_DESTROY.store(false, Ordering::Relaxed);
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -181,7 +282,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ERASEBKGND => LRESULT(1),
             // Also fires if Explorer restarts and takes our parent down with it.
             WM_DESTROY => {
-                PostQuitMessage(0);
+                if !OWN_DESTROY.load(Ordering::Relaxed) {
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -238,21 +341,10 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     (rc.right - rc.left, rc.bottom - rc.top)
 }
 
-/// Top-left cell of the clock so it is centred on the primary monitor.
-fn clock_origin(parent: HWND, r: &render::Renderer) -> (i32, i32) {
-    unsafe {
-        // Primary monitor in screen coordinates is (0,0)-(cx,cy); map into the parent's client
-        // area, which our window fills from (0,0).
-        let mut pts = [POINT::default(), POINT { x: GetSystemMetrics(SM_CXSCREEN), y: GetSystemMetrics(SM_CYSCREEN) }];
-        MapWindowPoints(None, Some(parent), &mut pts);
-        let cx = (pts[0].x + pts[1].x) / 2 / r.cell.0 as i32;
-        let cy = (pts[0].y + pts[1].y) / 2 / r.cell.1 as i32;
-        ((cx - CLOCK_COLS / 2).max(0), (cy - CLOCK_ROWS / 2).max(0))
-    }
-}
-
-fn draw_clock(cells: &mut [u8], cols: i32, (x0, y0): (i32, i32), h: u16, m: u16, s: u16) {
+/// Clear the grid and draw the clock centred in it.
+fn draw_clock(cells: &mut [u8], cols: i32, rows: i32, h: u16, m: u16, s: u16) {
     cells.fill(0);
+    let (x0, y0) = (((cols - CLOCK_COLS) / 2).max(0), ((rows - CLOCK_ROWS) / 2).max(0));
     let glyphs = [h / 10, h % 10, 10, m / 10, m % 10, 10, s / 10, s % 10];
     let mut x = x0;
     for g in glyphs {
