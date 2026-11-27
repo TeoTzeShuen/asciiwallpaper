@@ -35,11 +35,16 @@ const RIPPLE: f32 = 0.008;
 /// Characters from dark to bright.
 const RAMP: &[u8] = b".:-=+*#%@";
 
-/// The cropped photo resampled to one texel per cell, with the foliage already dimmed.
+/// The cropped photo resampled to one texel per cell, with the foliage already dimmed,
+/// plus per-column and per-row noise/sway weights cached for this grid size.
 struct Fitted {
     w: u32,
     h: u32,
     px: Vec<[f32; 3]>,
+    /// Per column `0..w`: lattice cell index `ix` (0..=2) and smoothstep weights for `u*3` and `u*3+17`.
+    col_x: Vec<(u8, f32, f32)>,
+    /// Per row `0..h`: stem sway lever, lattice cell index `iy` (0..=2), and smoothstep weight for `v*3`.
+    row_y: Vec<(f32, u8, f32)>,
 }
 
 pub struct Photo {
@@ -107,26 +112,61 @@ impl Photo {
         // Displacements in cells.
         let (sway_x, ripple_x, ripple_y) = (look.sway * SWAY * pic_h / cw, look.wind * RIPPLE * pic_h / cw, look.wind * RIPPLE * pic_h / ch);
         let sway = (t * 0.5).sin() + 0.4 * (t * 0.83 + 1.3).sin();
-        for y in by.max(0)..(by + bh as i32).min(c.rows as i32) {
-            let v = (y - by) as f32 / bh as f32;
-            // Stems are rooted at the bottom: the higher up, the further it sways.
-            let lever = (1.0 - v).powf(1.5);
-            for x in bx.max(0)..(bx + bw as i32).min(c.cols as i32) {
-                let u = (x - bx) as f32 / bw as f32;
-                let dx = sway_x * lever * sway + ripple_x * (noise([u * 3.0, v * 3.0, t * 0.25]) - 0.5) * 2.0;
-                let dy = ripple_y * (noise([u * 3.0 + 17.0, v * 3.0, t * 0.25]) - 0.5) * 2.0;
-                let [r, g, b] = f.sample((x - bx) as f32 - dx, (y - by) as f32 - dy);
-                let lum = 0.3 * r + 0.59 * g + 0.11 * b;
-                if lum < BLACK {
-                    continue;
+        let x0 = bx.max(0);
+        let x1 = (bx + bw as i32).min(c.cols as i32);
+        let y0 = by.max(0);
+        let y1 = (by + bh as i32).min(c.rows as i32);
+
+        let write_cell = |c: &mut Cells, i: usize, [r, g, b]: [f32; 3]| {
+            let lum = 0.3 * r + 0.59 * g + 0.11 * b;
+            if lum < BLACK {
+                return;
+            }
+            let k = ((lum - BLACK) / (WHITE - BLACK)).clamp(0.0, 1.0).powf(0.7);
+            c.ch[i] = RAMP[((k * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1)];
+            // Small glyphs show little ink, so colours are pushed towards full brightness
+            // (keeping the hue) and the character density carries the shading.
+            let gain = (0.45 + 0.55 * k) / r.max(g).max(b).max(0.2);
+            c.fg[i] = rgba([r, g, b].map(|v| (v * gain * 255.0).min(255.0) as u8));
+        };
+
+        if look.wind == 0.0 {
+            for y in y0..y1 {
+                let py = (y - by) as usize;
+                let base_dx = sway_x * f.row_y[py].0 * sway;
+                let row = (y as u32 * c.cols) as usize;
+                for x in x0..x1 {
+                    let rgb = f.sample((x - bx) as f32 - base_dx, py as f32);
+                    write_cell(c, row + x as usize, rgb);
                 }
-                let k = ((lum - BLACK) / (WHITE - BLACK)).clamp(0.0, 1.0).powf(0.7);
-                let i = (y as u32 * c.cols + x as u32) as usize;
-                c.ch[i] = RAMP[((k * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1)];
-                // Small glyphs show little ink, so colours are pushed towards full brightness
-                // (keeping the hue) and the character density carries the shading.
-                let gain = (0.45 + 0.55 * k) / r.max(g).max(b).max(0.2);
-                c.fg[i] = rgba([r, g, b].map(|v| (v * gain * 255.0).min(255.0) as u8));
+            }
+        } else {
+            // u*3 and v*3 stay inside [0, 3), so each noise field spans a 4x4 lattice at constant
+            // z = t*0.25. Precompute z once per frame and y once per row (no hashing or floor per cell).
+            let z = t * 0.25;
+            let lattice = |ox: i32| -> [[f32; 4]; 4] {
+                std::array::from_fn(|iy| std::array::from_fn(|ix| noise([(ox + ix as i32) as f32, iy as f32, z])))
+            };
+            let (lx, ly) = (lattice(0), lattice(17));
+            for y in y0..y1 {
+                let py = (y - by) as usize;
+                let (lever, iy, uy) = f.row_y[py];
+                let iy = iy as usize;
+                let base_dx = sway_x * lever * sway;
+                let rx: [f32; 4] = std::array::from_fn(|ix| lx[iy][ix] + (lx[iy + 1][ix] - lx[iy][ix]) * uy);
+                let ry: [f32; 4] = std::array::from_fn(|ix| ly[iy][ix] + (ly[iy + 1][ix] - ly[iy][ix]) * uy);
+                let row = (y as u32 * c.cols) as usize;
+                for x in x0..x1 {
+                    let px = (x - bx) as usize;
+                    let (ix, ux, uxy) = f.col_x[px];
+                    let ix = ix as usize;
+                    let nx = rx[ix] + (rx[ix + 1] - rx[ix]) * ux;
+                    let ny = ry[ix] + (ry[ix + 1] - ry[ix]) * uxy;
+                    let dx = base_dx + ripple_x * (nx - 0.5) * 2.0;
+                    let dy = ripple_y * (ny - 0.5) * 2.0;
+                    let rgb = f.sample(px as f32 - dx, py as f32 - dy);
+                    write_cell(c, row + x as usize, rgb);
+                }
             }
         }
     }
@@ -157,7 +197,24 @@ impl Photo {
                 px.push(sum.map(|v| v / n));
             }
         }
-        Fitted { w, h, px }
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        let col_x = (0..w)
+            .map(|x| {
+                let fx = x as f32 / w as f32 * 3.0;
+                let ix = (fx as u8).min(2);
+                (ix, smooth(fx - ix as f32), smooth((fx + 17.0) - (ix + 17) as f32))
+            })
+            .collect();
+        let row_y = (0..h)
+            .map(|y| {
+                let v = y as f32 / h as f32;
+                let fy = v * 3.0;
+                let iy = (fy as u8).min(2);
+                // Stems are rooted at the bottom: the higher up, the further it sways.
+                ((1.0 - v).powf(1.5), iy, smooth(fy - iy as f32))
+            })
+            .collect();
+        Fitted { w, h, px, col_x, row_y }
     }
 }
 
@@ -167,12 +224,19 @@ impl Fitted {
         let (x, y) = (x - 0.5, y - 0.5);
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
-        let at = |xi: i32, yi: i32| {
-            if xi < 0 || yi < 0 || xi >= self.w as i32 || yi >= self.h as i32 { [0.0; 3] } else { self.px[(yi as u32 * self.w + xi as u32) as usize] }
-        };
         let (x0, y0) = (x0 as i32, y0 as i32);
-        let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
-        std::array::from_fn(|j| (a[j] * (1.0 - fx) + b[j] * fx) * (1.0 - fy) + (c[j] * (1.0 - fx) + d[j] * fx) * fy)
+        let (a, b, c, d) = if x0 >= 0 && y0 >= 0 && x0 + 1 < self.w as i32 && y0 + 1 < self.h as i32 {
+            let w = self.w as usize;
+            let i = y0 as usize * w + x0 as usize;
+            (self.px[i], self.px[i + 1], self.px[i + w], self.px[i + w + 1])
+        } else {
+            let at = |xi: i32, yi: i32| {
+                if xi < 0 || yi < 0 || xi >= self.w as i32 || yi >= self.h as i32 { [0.0; 3] } else { self.px[(yi as u32 * self.w + xi as u32) as usize] }
+            };
+            (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1))
+        };
+        let (mx, my) = (1.0 - fx, 1.0 - fy);
+        std::array::from_fn(|j| (a[j] * mx + b[j] * fx) * my + (c[j] * mx + d[j] * fx) * fy)
     }
 }
 
