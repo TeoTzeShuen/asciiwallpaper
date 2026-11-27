@@ -49,6 +49,11 @@ const ID_STATUS: i32 = 112;
 const ID_QUIT: i32 = 113;
 const ID_SCALE: i32 = 114;
 const ID_TEXT_SCALE: i32 = 115;
+const ID_PHOTO: i32 = 116;
+const ID_PHOTO_FOLDER: i32 = 117;
+const ID_RESCAN: i32 = 118;
+/// Photo look fields (`config::LOOK_META` order) are ID_LOOK + 0..6.
+const ID_LOOK: i32 = 120;
 
 #[derive(Default)]
 struct Ui {
@@ -61,6 +66,8 @@ struct Ui {
     swatch: HBRUSH,
     /// Background colour chosen in the window (not applied until Apply).
     bg: Rgb,
+    /// Photo folder chosen in the window (empty = the default), not applied until Apply.
+    photo_dir: String,
     /// Custom colours of the colour picker, kept between openings.
     custom: [COLORREF; 16],
     /// The config the window shows when it opens.
@@ -240,7 +247,7 @@ unsafe fn create_settings() -> Result<()> {
         let s = |v: i32| v * dpi as i32 / 96;
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let height = MARGIN + 10 * ROW + 46;
+        let height = MARGIN + 13 * ROW + 46;
         let mut rc = RECT { left: 0, top: 0, right: s(W), bottom: s(height) };
         AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi)?;
         let hwnd = CreateWindowExW(
@@ -253,6 +260,7 @@ unsafe fn create_settings() -> Result<()> {
             u.settings = hwnd;
             u.font = font;
             u.bg = cur.bg;
+            u.photo_dir = cur.photo_dir.clone();
         });
 
         let add = |class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
@@ -275,34 +283,48 @@ unsafe fn create_settings() -> Result<()> {
 
         label("Scene", 0);
         let scene = add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(0), 200, 200, ID_SCENE);
-        for name in ["Clock", "Sphere", "Animation"] {
+        for name in ["Clock", "Sphere", "Photo", "Animation"] {
             combo_add(scene, name);
         }
-        combo_select(scene, match cur.scene {
-            Scene::Clock => 0,
-            Scene::Sphere => 1,
-            Scene::Anim => 2,
-        });
+        combo_select(scene, SCENES.iter().position(|&s| s == cur.scene).unwrap_or(0));
 
         label("Animation", 1);
         add(w!("EDIT"), &cur.anim, edit_style, WS_EX_CLIENTEDGE, X, y(1), 206, H, ID_ANIM);
         add(w!("BUTTON"), "File...", button, WINDOW_EX_STYLE(0), X + 212, y(1), 66, H + 1, ID_FILE);
         add(w!("BUTTON"), "Folder...", button, WINDOW_EX_STYLE(0), X + 284, y(1), 72, H + 1, ID_FOLDER);
 
-        label("Frame rate", 2);
-        add(w!("EDIT"), &cur.fps.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(2), 50, H, ID_FPS);
-        add(w!("STATIC"), &format!("fps (1-{MAX_FPS}, for sphere and animations)"), 0, WINDOW_EX_STYLE(0), X + 58, y(2) + 3, 290, H, -1);
+        label("Photo", 2);
+        add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(2), 206, 300, ID_PHOTO);
+        add(w!("BUTTON"), "Folder...", button, WINDOW_EX_STYLE(0), X + 212, y(2), 72, H + 1, ID_PHOTO_FOLDER);
+        add(w!("BUTTON"), "Rescan", button, WINDOW_EX_STYLE(0), X + 290, y(2), 66, H + 1, ID_RESCAN);
+        fill_photos(hwnd, &cur.photo);
 
-        label("Glyph size", 3);
-        add(w!("EDIT"), &cur.glyph_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(3), 50, H, ID_SCALE);
-        add(w!("STATIC"), &format!("scene characters ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(3) + 3, 290, H, -1);
+        // Photo look: two rows of three small number fields, from config::LOOK_META.
+        label("Photo place", 3);
+        label("Photo look", 4);
+        let mut look = cur.look;
+        for (i, (f, (_, _, name, ..))) in look.fields().into_iter().zip(config::LOOK_META).enumerate() {
+            let (row, x) = (3 + i as i32 / 3, X + (i as i32 % 3) * 82);
+            add(w!("STATIC"), name, 0, WINDOW_EX_STYLE(0), x, y(row) + 3, 32, H, -1);
+            add(w!("EDIT"), &f.to_string(), edit_style, WS_EX_CLIENTEDGE, x + 32, y(row), 42, H, ID_LOOK + i as i32);
+        }
+        add(w!("STATIC"), "% of screen", 0, WINDOW_EX_STYLE(0), X + 248, y(3) + 3, 100, H, -1);
+        add(w!("STATIC"), "%; 1 = default", 0, WINDOW_EX_STYLE(0), X + 248, y(4) + 3, 94, H, -1);
 
-        label("Text size", 4);
-        add(w!("EDIT"), &cur.text_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(4), 50, H, ID_TEXT_SCALE);
-        add(w!("STATIC"), &format!("usage overlay ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(4) + 3, 290, H, -1);
+        label("Frame rate", 5);
+        add(w!("EDIT"), &cur.fps.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(5), 50, H, ID_FPS);
+        add(w!("STATIC"), &format!("fps (1-{MAX_FPS}, for sphere, photos and animations)"), 0, WINDOW_EX_STYLE(0), X + 58, y(5) + 3, 290, H, -1);
 
-        label("Display", 5);
-        let display = add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(5), 200, 200, ID_DISPLAY);
+        label("Glyph size", 6);
+        add(w!("EDIT"), &cur.glyph_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(6), 50, H, ID_SCALE);
+        add(w!("STATIC"), &format!("scene characters ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(6) + 3, 290, H, -1);
+
+        label("Text size", 7);
+        add(w!("EDIT"), &cur.text_scale.to_string(), edit_style, WS_EX_CLIENTEDGE, X, y(7), 50, H, ID_TEXT_SCALE);
+        add(w!("STATIC"), &format!("usage overlay ({MIN_SCALE}-{MAX_SCALE})"), 0, WINDOW_EX_STYLE(0), X + 58, y(7) + 3, 290, H, -1);
+
+        label("Display", 8);
+        let display = add(w!("COMBOBOX"), "", combo_style, WINDOW_EX_STYLE(0), X, y(8), 200, 200, ID_DISPLAY);
         combo_add(display, "Span all monitors");
         combo_add(display, "Mirror on each monitor");
         let chosen = if let Layout::Monitor(n) = cur.layout { n } else { 0 };
@@ -316,22 +338,22 @@ unsafe fn create_settings() -> Result<()> {
             Layout::Monitor(n) => n + 1,
         });
 
-        label("Background", 6);
+        label("Background", 9);
         const SS_SUNKEN: u32 = 0x1000; // sunken border (lives in a module we do not enable)
-        add(w!("STATIC"), "", SS_SUNKEN, WINDOW_EX_STYLE(0), X, y(6), 34, H, ID_SWATCH);
-        add(w!("STATIC"), &config::hex(cur.bg), 0, WINDOW_EX_STYLE(0), X + 42, y(6) + 3, 70, H, ID_BG);
-        add(w!("BUTTON"), "Change...", button, WINDOW_EX_STYLE(0), X + 118, y(6), 82, H + 1, ID_COLOUR);
+        add(w!("STATIC"), "", SS_SUNKEN, WINDOW_EX_STYLE(0), X, y(9), 34, H, ID_SWATCH);
+        add(w!("STATIC"), &config::hex(cur.bg), 0, WINDOW_EX_STYLE(0), X + 42, y(9) + 3, 70, H, ID_BG);
+        add(w!("BUTTON"), "Change...", button, WINDOW_EX_STYLE(0), X + 118, y(9), 82, H + 1, ID_COLOUR);
         set_swatch(hwnd, cur.bg);
 
-        label("Usage URL", 7);
-        add(w!("EDIT"), &cur.data_url, edit_style, WS_EX_CLIENTEDGE, X, y(7), W - X - MARGIN, H, ID_URL);
+        label("Usage URL", 10);
+        add(w!("EDIT"), &cur.data_url, edit_style, WS_EX_CLIENTEDGE, X, y(10), W - X - MARGIN, H, ID_URL);
 
-        let check = add(w!("BUTTON"), "Start with Windows", tab | BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), X, y(8), 200, H, ID_AUTOSTART);
+        let check = add(w!("BUTTON"), "Start with Windows", tab | BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), X, y(11), 200, H, ID_AUTOSTART);
         if config::autostart() {
             SendMessageW(check, BM_SETCHECK, Some(WPARAM(BST_CHECKED.0 as usize)), None);
         }
 
-        add(w!("STATIC"), "Leave the URL empty to hide the usage overlay.", 0, WINDOW_EX_STYLE(0), MARGIN, y(9) + 3, W - 2 * MARGIN, H, ID_STATUS);
+        add(w!("STATIC"), "Leave the URL empty to hide the usage overlay.", 0, WINDOW_EX_STYLE(0), MARGIN, y(12) + 3, W - 2 * MARGIN, H, ID_STATUS);
 
         let by = height - MARGIN - H - 2;
         add(w!("BUTTON"), "Quit wallpaper", button, WINDOW_EX_STYLE(0), MARGIN, by, 110, H + 2, ID_QUIT);
@@ -344,6 +366,27 @@ unsafe fn create_settings() -> Result<()> {
     }
 }
 
+/// Scenes in the order of the settings list.
+const SCENES: [Scene; 4] = [Scene::Clock, Scene::Sphere, Scene::Photo, Scene::Anim];
+
+/// Fill the photo list from the chosen folder, keeping `select` selected if it is still there.
+/// Returns a line for the status bar.
+unsafe fn fill_photos(hwnd: HWND, select: &str) -> String {
+    unsafe {
+        let combo = item(hwnd, ID_PHOTO);
+        SendMessageW(combo, CB_RESETCONTENT, None, None);
+        let dir = crate::photo::folder(&ui(|u| u.photo_dir.clone()));
+        let names = crate::photo::list(&dir);
+        for n in &names {
+            combo_add(combo, n);
+        }
+        if !names.is_empty() {
+            combo_select(combo, names.iter().position(|n| n == select).unwrap_or(0));
+        }
+        format!("{} photo(s) in {}", names.len(), dir.display())
+    }
+}
+
 unsafe fn combo_add(combo: HWND, text: &str) {
     let w = HSTRING::from(text);
     unsafe { SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize))) };
@@ -351,6 +394,20 @@ unsafe fn combo_add(combo: HWND, text: &str) {
 
 unsafe fn combo_select(combo: HWND, i: usize) {
     unsafe { SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(i)), None) };
+}
+
+/// Text of the selected item of a drop-down list, or empty if none is selected.
+unsafe fn combo_text(combo: HWND) -> String {
+    unsafe {
+        let i = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+        let n = SendMessageW(combo, CB_GETLBTEXTLEN, Some(WPARAM(i as usize)), None).0;
+        if i < 0 || n < 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        let n = SendMessageW(combo, CB_GETLBTEXT, Some(WPARAM(i as usize)), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
 }
 
 unsafe fn item(hwnd: HWND, id: i32) -> HWND {
@@ -389,7 +446,7 @@ fn colorref([r, g, b]: Rgb) -> COLORREF {
 unsafe fn read_settings(hwnd: HWND) -> std::result::Result<(Config, bool), String> {
     unsafe {
         let sel = |id| SendMessageW(item(hwnd, id), CB_GETCURSEL, None, None).0 as usize;
-        let scene = [Scene::Clock, Scene::Sphere, Scene::Anim][sel(ID_SCENE).min(2)];
+        let scene = SCENES[sel(ID_SCENE).min(SCENES.len() - 1)];
         let layout = match sel(ID_DISPLAY) {
             0 => Layout::Span,
             1 => Layout::Mirror,
@@ -414,8 +471,20 @@ unsafe fn read_settings(hwnd: HWND) -> std::result::Result<(Config, bool), Strin
         if scene == Scene::Anim && anim.is_empty() {
             return Err("Choose an animation file or folder.".into());
         }
+        let photo = combo_text(item(hwnd, ID_PHOTO));
+        if scene == Scene::Photo && photo.is_empty() {
+            return Err("No photos in the photo folder: add some and press Rescan, or pick another folder.".into());
+        }
+        let mut look = config::PhotoLook::default();
+        for (i, (f, (_, _, name, min, max))) in look.fields().into_iter().zip(config::LOOK_META).enumerate() {
+            *f = text(hwnd, ID_LOOK + i as i32)
+                .parse()
+                .ok()
+                .filter(|x| (min..=max).contains(x))
+                .ok_or(format!("Photo {name} must be a number from {min} to {max}."))?;
+        }
         let autostart = SendMessageW(item(hwnd, ID_AUTOSTART), BM_GETCHECK, None, None).0 as u32 == BST_CHECKED.0;
-        Ok((Config { scene, anim, fps, layout, bg: ui(|u| u.bg), data_url, glyph_scale, text_scale }, autostart))
+        Ok((Config { scene, anim, photo_dir: ui(|u| u.photo_dir.clone()), photo, look, fps, layout, bg: ui(|u| u.bg), data_url, glyph_scale, text_scale }, autostart))
     }
 }
 
@@ -436,11 +505,20 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                     ID_QUIT => ui(|u| u.requests.push(Request::Quit)),
                     id @ (ID_FILE | ID_FOLDER) => {
-                        if let Some(p) = pick_path(hwnd, id == ID_FOLDER) {
+                        if let Some(p) = pick_path(hwnd, id == ID_FOLDER, w!("Folder of .txt frames")) {
                             let _ = SetWindowTextW(item(hwnd, ID_ANIM), &HSTRING::from(p));
+                            combo_select(item(hwnd, ID_SCENE), 3);
+                        }
+                    }
+                    ID_PHOTO_FOLDER => {
+                        if let Some(p) = pick_path(hwnd, true, w!("Folder of photos")) {
+                            ui(|u| u.photo_dir = p);
+                            set_status(&fill_photos(hwnd, ""));
                             combo_select(item(hwnd, ID_SCENE), 2);
                         }
                     }
+                    ID_RESCAN => set_status(&fill_photos(hwnd, &combo_text(item(hwnd, ID_PHOTO)))),
+                    ID_PHOTO if (wp.0 >> 16) as u32 == CBN_SELCHANGE => combo_select(item(hwnd, ID_SCENE), 2),
                     ID_COLOUR => {
                         if let Some(c) = pick_colour(hwnd) {
                             set_swatch(hwnd, c);
@@ -469,13 +547,13 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
 }
 
-/// Standard open dialog for a `.txt` file, or a folder picker.
-unsafe fn pick_path(owner: HWND, folder: bool) -> Option<String> {
+/// Standard open dialog for a `.txt` file, or a folder picker titled `title`.
+unsafe fn pick_path(owner: HWND, folder: bool, title: PCWSTR) -> Option<String> {
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         if folder {
             dlg.SetOptions(dlg.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
-            let _ = dlg.SetTitle(w!("Folder of .txt frames"));
+            let _ = dlg.SetTitle(title);
         } else {
             let types = [
                 COMDLG_FILTERSPEC { pszName: w!("Text files"), pszSpec: w!("*.txt") },

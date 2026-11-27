@@ -1,6 +1,6 @@
 # asciiwallpaper
 
-A tiny native Windows live wallpaper: ASCII scenes (a big-digit clock, a spinning sphere, frame-file animations) rendered with
+A tiny native Windows live wallpaper: ASCII scenes (a big-digit clock, a spinning sphere, swaying flowers, frame-file animations) rendered with
 Direct3D 11 behind the desktop icons. Written in Rust with only the `windows` crate. The
 aim is to use far less than browser-based wallpapers: it redraws once a second, sleeps in
 between, and pauses while a fullscreen app is in front.
@@ -30,12 +30,27 @@ Only one instance runs at a time; a second launch exits straight away.
 |---|---|
 | *(none)* or `--scene clock` | Big-digit `HH:MM:SS` clock. Redraws once a second. |
 | `--scene sphere` | A shaded ASCII sphere spinning on a tilted axis, with a soft glow behind it. Redraws at 15 fps by default (about 1% of one CPU core). |
+| `--scene photo` | A photo from the photo folder in coloured ASCII in the bottom-right corner, swaying gently with a slow wind ripple. Redraws at `--fps`. |
+| `--photo NAME` | Show that photo: a file name in the photo folder (`--photo oriental-stargazer.webp`) or a path to any image. Implies `--scene photo`. |
+| `--photo-size N` | Photo height, % of the screen height (5-100, default 56). |
+| `--photo-x N`, `--photo-y N` | Photo centre, % across the screen and % down to the taskbar (0-100, default 82 and 70). |
+| `--photo-dark N` | Darkness threshold, % brightness (0-100, default 0 = off): photo areas darker than this go blank. Use it to drop a dark background. |
+| `--photo-sway N`, `--photo-wind N` | Stem sway and wind ripple, as multiples of the default (0-10, default 1; 0 = still). |
 
 `--fps N` sets the frame rate of animated scenes, from 1 to 30 (default 15). CPU use scales
 roughly with it. It has no effect on the clock, which always redraws once a second.
 
 Tuning constants (sphere size, light direction, spin speed, glow) are at the top of the
-sphere section in `src/scene.rs`.
+sphere section in `src/scene.rs`. The photo scenes' (auto-crop, placement, background dimming, sway) are at the top of
+`src/photo.rs`.
+
+Photos are read from the photo folder: by default the nearest `refimage` folder in or above the
+program's folder (the project's `refimage/` when running from `target
+elease`), or any folder
+chosen in settings. Formats: bmp, gif, jpg, png, tif, webp, jxr. No rebuild is needed: add files,
+press Rescan in settings, pick one and Apply. Each photo
+is cropped automatically to its bright subject, and green, dark areas are dimmed, which suits
+flowers on foliage. Cut-out PNGs with a transparent background work best.
 
 ### Glyph size
 
@@ -128,7 +143,9 @@ Layout changes (resolution, monitors added or removed) are picked up on the next
 A tray icon (a green `@`) appears while the wallpaper runs. Click it, with either button, to
 open the settings window:
 
-- Scene (clock, sphere or animation), with File... and Folder... pickers for animations
+- Scene (clock, sphere, photo or animation), with File... and Folder... pickers for animations;
+  Photo list with Folder... and Rescan
+- Photo place (size, x, y) and Photo look (darkness threshold, sway, wind)
 - Frame rate
 - Glyph size and text size (see below)
 - Display: span all monitors, mirror on each, or one monitor only

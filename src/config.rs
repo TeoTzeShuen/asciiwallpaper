@@ -30,8 +30,47 @@ pub enum Scene {
     Clock,
     /// Spinning shaded sphere; redraws at `fps`.
     Sphere,
+    /// A photo from the photo folder, swaying; redraws at `fps`.
+    Photo,
     /// Frame-file animation from `anim`.
     Anim,
+}
+
+/// How the photo scene is placed and moves. Percentages are of the screen (`y` of the height
+/// above the taskbar); sway and wind are multiples of the default motion.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PhotoLook {
+    /// Picture height, % of the screen height.
+    pub size: f32,
+    /// Picture centre, % across and % down.
+    pub x: f32,
+    pub y: f32,
+    /// Photo pixels darker than this (% brightness) become black, so they stay blank.
+    pub dark: f32,
+    pub sway: f32,
+    pub wind: f32,
+}
+
+impl Default for PhotoLook {
+    fn default() -> Self {
+        PhotoLook { size: 56.0, x: 82.0, y: 70.0, dark: 0.0, sway: 1.0, wind: 1.0 }
+    }
+}
+
+/// Per `PhotoLook` field, in `fields()` order: config key, flag, settings label, min, max.
+pub const LOOK_META: [(&str, &str, &str, f32, f32); 6] = [
+    ("photo_size", "--photo-size", "size", 5.0, 100.0),
+    ("photo_x", "--photo-x", "x", 0.0, 100.0),
+    ("photo_y", "--photo-y", "y", 0.0, 100.0),
+    ("photo_dark", "--photo-dark", "dark", 0.0, 100.0),
+    ("photo_sway", "--photo-sway", "sway", 0.0, 10.0),
+    ("photo_wind", "--photo-wind", "wind", 0.0, 10.0),
+];
+
+impl PhotoLook {
+    pub fn fields(&mut self) -> [&mut f32; 6] {
+        [&mut self.size, &mut self.x, &mut self.y, &mut self.dark, &mut self.sway, &mut self.wind]
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -39,6 +78,11 @@ pub struct Config {
     pub scene: Scene,
     /// Folder of `.txt` frames or a single text file, for `Scene::Anim`.
     pub anim: String,
+    /// Folder of photos for `Scene::Photo`; empty = the nearest `refimage` folder above the exe.
+    pub photo_dir: String,
+    /// File name of the photo in `photo_dir`; empty = the first one.
+    pub photo: String,
+    pub look: PhotoLook,
     /// Frame rate of animated scenes, 1..=MAX_FPS.
     pub fps: u32,
     pub layout: Layout,
@@ -54,7 +98,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { scene: Scene::Clock, anim: String::new(), fps: 15, layout: Layout::Span, bg: [0, 0, 0], data_url: String::new(), glyph_scale: 1.0, text_scale: 1.0 }
+        Config { scene: Scene::Clock, anim: String::new(), photo_dir: String::new(), photo: String::new(), look: PhotoLook::default(), fps: 15, layout: Layout::Span, bg: [0, 0, 0], data_url: String::new(), glyph_scale: 1.0, text_scale: 1.0 }
     }
 }
 
@@ -76,6 +120,17 @@ impl Config {
                 }
                 if let Some(s) = v["anim"].as_str() {
                     c.anim = s.into();
+                }
+                if let Some(s) = v["photo_dir"].as_str() {
+                    c.photo_dir = s.into();
+                }
+                if let Some(s) = v["photo"].as_str() {
+                    c.photo = s.into();
+                }
+                for (f, (key, _, _, min, max)) in c.look.fields().into_iter().zip(LOOK_META) {
+                    if let Some(x) = v[key].as_f64().map(|x| x as f32).filter(|x| (min..=max).contains(x)) {
+                        *f = x;
+                    }
                 }
                 if let Some(n) = v["fps"].as_u64().filter(|n| (1..=MAX_FPS as u64).contains(n)) {
                     c.fps = n as u32;
@@ -105,9 +160,11 @@ impl Config {
         let p = path().ok_or("APPDATA is not set")?;
         let err = |e: std::io::Error| format!("{}: {e}", p.display());
         std::fs::create_dir_all(p.parent().unwrap()).map_err(err)?;
-        let v = json!({
+        let mut v = json!({
             "scene": scene_name(self.scene),
             "anim": self.anim,
+            "photo_dir": self.photo_dir,
+            "photo": self.photo,
             "fps": self.fps,
             "layout": layout_name(self.layout),
             "bg": hex(self.bg),
@@ -116,6 +173,10 @@ impl Config {
             "glyph_scale": (self.glyph_scale as f64 * 1000.0).round() / 1000.0,
             "text_scale": (self.text_scale as f64 * 1000.0).round() / 1000.0,
         });
+        let mut look = self.look;
+        for (f, (key, ..)) in look.fields().into_iter().zip(LOOK_META) {
+            v[key] = json!((*f as f64 * 1000.0).round() / 1000.0);
+        }
         std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).map_err(err)
     }
 
@@ -124,7 +185,7 @@ impl Config {
         // Some(value-or-None) when the flag is present.
         let flag = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).map(String::as_str));
         if let Some(v) = flag("--scene") {
-            self.scene = v.and_then(parse_scene).ok_or("--scene needs one of: clock, sphere, anim")?;
+            self.scene = v.and_then(parse_scene).ok_or("--scene needs one of: clock, sphere, photo, anim")?;
         }
         if let Some(v) = flag("--anim") {
             if self.scene != Scene::Anim && flag("--scene").is_some() {
@@ -132,6 +193,27 @@ impl Config {
             }
             self.anim = v.ok_or("--anim needs a folder of .txt frames or a text file")?.into();
             self.scene = Scene::Anim;
+        }
+        if let Some(v) = flag("--photo") {
+            if self.scene != Scene::Photo && flag("--scene").is_some() {
+                return Err("--photo shows a photo; leave out --scene or use --scene photo".into());
+            }
+            let v = v.ok_or("--photo needs a photo file, or the name of one in the photo folder")?;
+            // A path to an image picks its folder too; a bare name is looked up in the photo folder.
+            let p = std::path::Path::new(v);
+            match (p.parent().filter(|d| !d.as_os_str().is_empty()), p.file_name()) {
+                (Some(dir), Some(name)) => {
+                    self.photo_dir = dir.to_string_lossy().into();
+                    self.photo = name.to_string_lossy().into();
+                }
+                _ => self.photo = v.into(),
+            }
+            self.scene = Scene::Photo;
+        }
+        for (f, (_, name, _, min, max)) in self.look.fields().into_iter().zip(LOOK_META) {
+            if let Some(v) = flag(name) {
+                *f = v.and_then(|x| x.parse().ok()).filter(|x| (min..=max).contains(x)).ok_or(format!("{name} needs a number from {min} to {max}"))?;
+            }
         }
         if let Some(v) = flag("--fps") {
             self.fps = v.and_then(|n| n.parse().ok()).filter(|n| (1..=MAX_FPS).contains(n)).ok_or(format!("--fps needs a number from 1 to {MAX_FPS}"))?;
@@ -174,6 +256,7 @@ fn parse_scene(s: &str) -> Option<Scene> {
     match s {
         "clock" => Some(Scene::Clock),
         "sphere" => Some(Scene::Sphere),
+        "photo" => Some(Scene::Photo),
         "anim" => Some(Scene::Anim),
         _ => None,
     }
@@ -183,6 +266,7 @@ fn scene_name(s: Scene) -> &'static str {
     match s {
         Scene::Clock => "clock",
         Scene::Sphere => "sphere",
+        Scene::Photo => "photo",
         Scene::Anim => "anim",
     }
 }

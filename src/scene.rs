@@ -127,7 +127,7 @@ fn hash(x: i32, y: i32, z: i32) -> f32 {
 }
 
 /// Smooth 3D value noise, 0..1.
-fn noise(p: [f32; 3]) -> f32 {
+pub fn noise(p: [f32; 3]) -> f32 {
     let f = p.map(f32::floor);
     let [ix, iy, iz] = f.map(|v| v as i32);
     let [ux, uy, uz] = [0, 1, 2].map(|k| {

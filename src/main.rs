@@ -10,6 +10,7 @@
 mod anim;
 mod config;
 mod data;
+mod photo;
 mod render;
 mod scene;
 mod ui;
@@ -129,6 +130,7 @@ struct Screen {
 struct Live {
     cfg: Config,
     anim: Option<anim::Anim>,
+    photo: Option<photo::Photo>,
     feed: Option<Arc<Mutex<data::Feed>>>,
 }
 
@@ -143,19 +145,23 @@ impl Live {
             }
             _ => None,
         };
+        let photo = match cfg.scene {
+            Scene::Photo => Some(photo::Photo::load(&photo::folder(&cfg.photo_dir), &cfg.photo, cfg.look)?),
+            _ => None,
+        };
         let feed = match prev {
             _ if cfg.data_url.is_empty() => None,
             Some(p) if p.cfg.data_url == cfg.data_url => p.feed.clone(),
             _ => Some(data::spawn(cfg.data_url.clone(), DATA_INTERVAL)),
         };
-        Ok(Live { cfg, anim, feed })
+        Ok(Live { cfg, anim, photo, feed })
     }
 
     /// Animated scenes redraw at `fps`; the rest once a second (for the clock and the overlay).
     fn animated(&self) -> bool {
         match self.cfg.scene {
             Scene::Clock => false,
-            Scene::Sphere => true,
+            Scene::Sphere | Scene::Photo => true,
             Scene::Anim => self.anim.as_ref().is_some_and(|a| a.len() > 1),
         }
     }
@@ -275,6 +281,11 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                     match live.cfg.scene {
                         Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
                         Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
+                        Scene::Photo => {
+                            if let Some(p) = &live.photo {
+                                p.draw(&mut s.cells, gpu.cell, secs, bg, (s.usable_rows * gpu.text_cell.1 as i32) as f32);
+                            }
+                        }
                         Scene::Anim => {
                             if let Some(a) = &live.anim {
                                 a.draw(&mut s.cells, secs, fps, ANIM_FG, bg);
