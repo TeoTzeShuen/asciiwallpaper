@@ -10,6 +10,9 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Power::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Controls::BST_CHECKED;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::*;
@@ -75,6 +78,10 @@ struct Ui {
     requests: Vec<Request>,
     /// Set on WM_DISPLAYCHANGE / WM_SETTINGCHANGE so the main loop re-checks monitors and work areas.
     display_changed: bool,
+    power_notify: HPOWERNOTIFY,
+    wts_registered: bool,
+    display_off: bool,
+    session_locked: bool,
 }
 
 thread_local! {
@@ -104,11 +111,15 @@ pub fn init(hinst: HINSTANCE, current: Config) -> Result<()> {
         });
         // A hidden top-level window receives the tray callbacks (and a second launch finds it by class).
         let tray = CreateWindowExW(WS_EX_TOOLWINDOW, TRAY_CLASS, w!("asciiwallpaper"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None)?;
+        let power_notify = RegisterPowerSettingNotification(HANDLE(tray.0), &GUID_CONSOLE_DISPLAY_STATE, REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_WINDOW_HANDLE.0)).unwrap_or_default();
+        let wts_registered = WTSRegisterSessionNotification(tray, NOTIFY_FOR_THIS_SESSION).is_ok();
         ui(|u| {
             u.hinst = hinst;
             u.icon = icon;
             u.tray = tray;
             u.current = current;
+            u.power_notify = power_notify;
+            u.wts_registered = wts_registered;
         });
         let mut nid = notify_data(tray);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -124,10 +135,16 @@ pub fn init(hinst: HINSTANCE, current: Config) -> Result<()> {
 
 /// Remove the tray icon and close the settings window.
 pub fn shutdown() {
-    let (tray, settings) = ui(|u| (u.tray, u.settings));
+    let (tray, settings, power_notify, wts_registered) = ui(|u| (u.tray, u.settings, u.power_notify, u.wts_registered));
     unsafe {
         if !settings.is_invalid() {
             let _ = DestroyWindow(settings);
+        }
+        if wts_registered {
+            let _ = WTSUnRegisterSessionNotification(tray);
+        }
+        if !power_notify.is_invalid() {
+            let _ = UnregisterPowerSettingNotification(power_notify);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(tray));
         let _ = DestroyWindow(tray);
@@ -142,6 +159,11 @@ pub fn take_requests() -> Vec<Request> {
 /// True if a display or work-area change message arrived since the last call.
 pub fn take_display_changed() -> bool {
     ui(|u| std::mem::take(&mut u.display_changed))
+}
+
+/// True while the display is off or the user session is locked.
+pub fn dormant() -> bool {
+    ui(|u| u.display_off || u.session_locked)
 }
 
 /// The config the window shows next time it opens (the one now running).
@@ -203,6 +225,22 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             ui(|u| u.display_changed = true);
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            let ps = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
+            if ps.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && ps.DataLength >= 4 {
+                let state = unsafe { std::ptr::read_unaligned(ps.Data.as_ptr() as *const u32) };
+                ui(|u| u.display_off = state == 0);
+            }
+            LRESULT(1)
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wp.0 as u32 {
+                WTS_SESSION_LOCK => ui(|u| u.session_locked = true),
+                WTS_SESSION_UNLOCK => ui(|u| u.session_locked = false),
+                _ => {}
+            }
+            LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

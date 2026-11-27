@@ -140,6 +140,16 @@ enum Cadence {
     Still,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TimerTarget {
+    None,
+    Hi(Instant),
+    /// Normal waitable timer for the 2 s pause poll.
+    Poll(Instant),
+    /// Normal waitable timer for the clock's next wall-clock second after `last_sec`.
+    Second(u16),
+}
+
 /// The running config plus what it needs loaded: animation frames and the usage feed.
 struct Live {
     cfg: Config,
@@ -150,7 +160,7 @@ struct Live {
 
 impl Live {
     /// Load what `cfg` needs. The usage feed is reused when the URL is unchanged.
-    fn new(cfg: Config, prev: Option<&Live>) -> std::result::Result<Live, String> {
+    fn new(cfg: Config, prev: Option<&Live>, pause: &Arc<data::Pause>) -> std::result::Result<Live, String> {
         let anim = match cfg.scene {
             Scene::Anim => {
                 let a = anim::Anim::load(std::path::Path::new(&cfg.anim))?;
@@ -166,7 +176,7 @@ impl Live {
         let feed = match prev {
             _ if cfg.data_url.is_empty() => None,
             Some(p) if p.cfg.data_url == cfg.data_url => p.feed.clone(),
-            _ => Some(data::spawn(cfg.data_url.clone(), DATA_INTERVAL)),
+            _ => Some(data::spawn(cfg.data_url.clone(), DATA_INTERVAL, pause.clone())),
         };
         Ok(Live { cfg, anim, photo, feed })
     }
@@ -195,11 +205,12 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
 
         // A config that can't load (say, an animation that was moved) falls back to the clock,
         // and the settings window opens to say why.
-        let (mut live, startup_error) = match Live::new(cfg.clone(), None) {
+        let feed_pause = data::Pause::new();
+        let (mut live, startup_error) = match Live::new(cfg.clone(), None, &feed_pause) {
             Ok(l) => (l, None),
             Err(e) => {
                 log!("{e}");
-                (Live::new(Config { scene: Scene::Clock, ..cfg }, None).unwrap(), Some(e))
+                (Live::new(Config { scene: Scene::Clock, ..cfg }, None, &feed_pause).unwrap(), Some(e))
             }
         };
         ui::init(hinst, live.cfg.clone())?;
@@ -213,20 +224,24 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
         let mut rects = Vec::new();
         let mut screens = Vec::new();
 
-        // Plain wait timeouts are rounded to the ~15.6 ms system tick; a high-resolution
-        // waitable timer keeps animation frames evenly spaced (Windows 10 1803+).
-        let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+        // High-resolution timer for animated frame pacing; normal waitable timer (with tolerable
+        // delay for timer coalescing) for the 2 s pause poll and once-a-second clock.
+        let hi_timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
             .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))?;
+        let coarse_timer = CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0)?;
         let start = Instant::now();
         let mut next_frame = start;
 
         let mut first_frame = true;
         let mut last_sec = u16::MAX;
         let mut paused = false;
+        let mut dormant = ui::dormant();
+        feed_pause.set(dormant);
         let mut next_poll = start;
         let mut check_layout = true;
         let mut dirty = true;
         let mut drawn_feed_gen = None;
+        let mut armed = TimerTarget::None;
         let result = 'main: loop {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -244,7 +259,7 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                     ui::Request::Quit => break 'main Ok(()),
                     ui::Request::Apply(cfg, autostart) => {
                         let before = live.cfg.clone();
-                        ui::set_status(&apply(&mut live, cfg, autostart));
+                        ui::set_status(&apply(&mut live, cfg, autostart, &feed_pause));
                         if live.cfg != before {
                             ui::set_current(live.cfg.clone());
                             if (live.cfg.glyph_scale, live.cfg.text_scale) != (before.glyph_scale, before.text_scale) {
@@ -272,13 +287,31 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
             }
 
             let now = Instant::now();
-            if now >= next_poll {
+            let now_dormant = ui::dormant();
+            if now_dormant != dormant {
+                log!("{}", if now_dormant { "dormant (display off or locked)" } else { "active" });
+                dormant = now_dormant;
+                if !dormant {
+                    check_layout = true;
+                    paused = should_pause();
+                    next_poll = now + Duration::from_millis(PAUSE_POLL_MS);
+                    if !paused {
+                        dirty = true;
+                        last_sec = u16::MAX;
+                        next_frame = now;
+                    }
+                }
+                feed_pause.set(dormant || paused);
+            }
+
+            if !dormant && now >= next_poll {
                 next_poll = now + Duration::from_millis(PAUSE_POLL_MS);
                 check_layout = true; // fallback in case a display or work-area change was missed
                 let p = should_pause();
                 if p != paused {
                     log!("{}", if p { "paused" } else { "resumed" });
                     paused = p;
+                    feed_pause.set(paused);
                     if !paused {
                         dirty = true; // redraw immediately on resume
                         last_sec = u16::MAX;
@@ -287,7 +320,8 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                 }
             }
 
-            if !paused && check_layout {
+            let inactive = dormant || paused;
+            if !inactive && check_layout {
                 check_layout = false;
                 match sync_layout(&gpu, parent, insert_after, hinst, live.cfg.layout, &mut rects, &mut screens) {
                     Ok(true) => {
@@ -311,7 +345,7 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                 Cadence::Second => t.wSecond != last_sec || dirty,
                 Cadence::Still => dirty,
             };
-            if !paused && due {
+            if !inactive && due {
                 let secs = (now - start).as_secs_f32();
                 for s in &mut screens {
                     draw_scene(&live, s, &gpu, t, secs);
@@ -344,24 +378,71 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                 }
             }
 
-            // Sleep until the next frame (or the next pause poll), waking for messages.
-            let wait = if paused || cadence == Cadence::Still {
-                next_poll.saturating_duration_since(Instant::now())
+            // Sleep until the next frame or pause poll (or with no timer while display off / locked).
+            // Only re-arm when the deadline changes, not on every window message.
+            let target = if dormant {
+                TimerTarget::None
+            } else if paused || cadence == Cadence::Still {
+                TimerTarget::Poll(next_poll)
             } else if cadence == Cadence::Animated {
-                next_frame.saturating_duration_since(Instant::now())
+                TimerTarget::Hi(next_frame)
             } else {
-                Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64)
+                TimerTarget::Second(last_sec)
             };
-            let due_time = -(wait.as_nanos().div_ceil(100) as i64); // negative = relative, in 100 ns units
-            if let Err(e) = SetWaitableTimer(timer, &due_time, 0, None, None, false) {
-                break Err(e);
+
+            if target != armed {
+                if matches!(armed, TimerTarget::Hi(_)) && !matches!(target, TimerTarget::Hi(_)) {
+                    let _ = CancelWaitableTimer(hi_timer);
+                } else if matches!(armed, TimerTarget::Poll(_) | TimerTarget::Second(_))
+                    && !matches!(target, TimerTarget::Poll(_) | TimerTarget::Second(_))
+                {
+                    let _ = CancelWaitableTimer(coarse_timer);
+                }
+                match target {
+                    TimerTarget::None => {}
+                    TimerTarget::Hi(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        let due_time = -(wait.as_nanos().div_ceil(100) as i64);
+                        if let Err(e) = SetWaitableTimer(hi_timer, &due_time, 0, None, None, false) {
+                            break Err(e);
+                        }
+                    }
+                    TimerTarget::Poll(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        let due_time = -(wait.as_nanos().div_ceil(100) as i64);
+                        let delay = if wait.is_zero() { 0 } else { 500 };
+                        if let Err(e) = SetWaitableTimerEx(coarse_timer, &due_time, 0, None, None, None, delay) {
+                            break Err(e);
+                        }
+                    }
+                    TimerTarget::Second(_) => {
+                        let wait = Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64);
+                        let due_time = -(wait.as_nanos().div_ceil(100) as i64);
+                        if let Err(e) = SetWaitableTimerEx(coarse_timer, &due_time, 0, None, None, None, 50) {
+                            break Err(e);
+                        }
+                    }
+                }
+                armed = target;
             }
-            if MsgWaitForMultipleObjects(Some(&[quit, timer]), false, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 {
+
+            let wait_res = match target {
+                TimerTarget::None => MsgWaitForMultipleObjects(Some(&[quit]), false, INFINITE, QS_ALLINPUT),
+                TimerTarget::Hi(_) => MsgWaitForMultipleObjects(Some(&[quit, hi_timer]), false, INFINITE, QS_ALLINPUT),
+                TimerTarget::Poll(_) | TimerTarget::Second(_) => {
+                    MsgWaitForMultipleObjects(Some(&[quit, coarse_timer]), false, INFINITE, QS_ALLINPUT)
+                }
+            };
+            if wait_res == WAIT_OBJECT_0 {
                 break Ok(());
+            }
+            if target != TimerTarget::None && wait_res == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                armed = TimerTarget::None;
             }
         };
         destroy_screens(&mut screens);
-        let _ = CloseHandle(timer);
+        let _ = CloseHandle(hi_timer);
+        let _ = CloseHandle(coarse_timer);
         result
     }
 }
@@ -373,15 +454,21 @@ fn font_px() -> i32 {
 
 /// Apply a config from the settings window: load it, save it, set autostart.
 /// Returns the message for the window's status line. On failure the old config keeps running.
-fn apply(live: &mut Live, cfg: Config, autostart: bool) -> String {
+fn apply(live: &mut Live, cfg: Config, autostart: bool, feed_pause: &Arc<data::Pause>) -> String {
     if let Layout::Monitor(n) = cfg.layout {
         let count = monitor_rects().len();
         if n > count {
             return format!("Monitor {n} is not connected ({count} found).");
         }
     }
-    match Live::new(cfg, Some(live)) {
-        Ok(l) => *live = l,
+    let url_changed = live.cfg.data_url != cfg.data_url;
+    match Live::new(cfg, Some(live), feed_pause) {
+        Ok(l) => {
+            *live = l;
+            if url_changed {
+                feed_pause.wake();
+            }
+        }
         Err(e) => return format!("Not applied: {e}"),
     }
     if let Err(e) = live.cfg.save() {
