@@ -32,6 +32,12 @@ Only one instance runs at a time; a second launch exits straight away.
 | `--monitor N` | Only monitor N (1 = leftmost, counting left to right). The other monitors keep the normal wallpaper. |
 | `--mirror` | Each monitor gets its own window with the same picture, centred on that monitor. |
 
+### Colours
+
+`--bg RRGGBB` sets the background colour as hex, e.g. `--bg 102030`. The default is black.
+In PowerShell, leave out the `#` or quote it (`--bg '#102030'`); otherwise PowerShell reads
+it as the start of a comment.
+
 Layout changes (resolution, monitors added or removed) are picked up on the next tick. With
 `--monitor N`, if monitor N goes away the program exits and restores the wallpaper.
 

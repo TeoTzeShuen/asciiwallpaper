@@ -21,7 +21,7 @@ use windows::core::*;
 
 const FONT_PX: i32 = 24; // glyph height at 96 DPI, scaled by the system DPI
 const FG: [f32; 3] = [0.25, 0.85, 0.35];
-const BG: [f32; 3] = [0.0, 0.0, 0.0];
+const BG: [f32; 3] = [0.0, 0.0, 0.0]; // default; override with --bg RRGGBB
 const PAUSE_POLL_MS: u64 = 2000;
 const QUIT_EVENT: PCWSTR = w!("Local\\AsciiWallpaperQuit");
 const CLASS: PCWSTR = w!("AsciiWallpaper");
@@ -76,6 +76,16 @@ fn parse_layout(args: &[String]) -> std::result::Result<Layout, String> {
     Ok(Layout::Span)
 }
 
+/// `--bg RRGGBB` (a leading `#` is allowed) as 0..1 floats; default `BG`.
+fn parse_bg(args: &[String]) -> std::result::Result<[f32; 3], String> {
+    let Some(i) = args.iter().position(|a| a == "--bg") else { return Ok(BG) };
+    let hex = args.get(i + 1).map(|s| s.trim_start_matches('#')).unwrap_or("");
+    match u32::from_str_radix(hex, 16) {
+        Ok(v) if hex.len() == 6 => Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8].map(|c| c as f32 / 255.0)),
+        _ => Err("--bg needs a hex colour like 102030".into()),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     unsafe {
@@ -91,9 +101,9 @@ fn main() {
         if args.iter().any(|a| a == "--console") {
             let _ = AllocConsole();
         }
-        let layout = match parse_layout(&args) {
-            Ok(l) => l,
-            Err(e) => {
+        let (layout, bg) = match (parse_layout(&args), parse_bg(&args)) {
+            (Ok(l), Ok(bg)) => (l, bg),
+            (Err(e), _) | (_, Err(e)) => {
                 log!("{e}");
                 return;
             }
@@ -108,7 +118,7 @@ fn main() {
         QUIT.store(quit.0 as isize, Ordering::Relaxed);
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
 
-        if let Err(e) = run(quit, layout) {
+        if let Err(e) = run(quit, layout, bg) {
             log!("error: {e}");
         }
         restore_wallpaper();
@@ -133,14 +143,14 @@ struct Screen {
     cells: Vec<u8>,
 }
 
-unsafe fn run(quit: HANDLE, layout: Layout) -> Result<()> {
+unsafe fn run(quit: HANDLE, layout: Layout, bg: [f32; 3]) -> Result<()> {
     unsafe {
         let (parent, insert_after) = find_desktop_parent()?;
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: CLASS, ..Default::default() });
 
         let dpi = GetDpiForSystem() as i32;
-        let gpu = render::Gpu::new(FONT_PX * dpi / 96, FG, BG)?;
+        let gpu = render::Gpu::new(FONT_PX * dpi / 96, FG, bg)?;
         let mut rects = Vec::new();
         let mut screens = Vec::new();
 
