@@ -139,6 +139,7 @@ pub struct Gpu {
 /// One window's swapchain and character grid.
 pub struct View {
     swapchain: IDXGISwapChain1,
+    back: ID3D11Texture2D,
     rtv: Option<ID3D11RenderTargetView>,
     /// Scene foreground (RGB+glyph), scene background, and text-layer foreground (RGB+glyph) textures.
     tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 3],
@@ -283,14 +284,18 @@ impl View {
                 grid_texture(gpu, text_cols, text_rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
             ];
 
-            Ok(View { swapchain, rtv, tex, width, height, cols, rows, text_cols, text_rows })
+            Ok(View { swapchain, back, rtv, tex, width, height, cols, rows, text_cols, text_rows })
         }
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Upload the scene grid (`cols` x `rows`) and, when `text_dirty` is set, the text layer
-    /// (`text_cols` x `text_rows`; only its foreground/glyph texture is used), draw, Present.
-    /// Errors (e.g. device removed) are returned to the caller.
-    pub fn draw(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells, text_dirty: bool) -> Result<()> {
+    /// (`text_cols` x `text_rows`; only its foreground/glyph texture is used), and draw into the
+    /// back buffer without presenting yet.
+    pub fn render(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells, text_dirty: bool) {
         unsafe {
             let ctx = &gpu.ctx;
             let [(fg, fg_srv), (bg, bg_srv), (tfg, tfg_srv)] = &self.tex;
@@ -315,8 +320,19 @@ impl View {
                 ..Default::default()
             }]));
             ctx.Draw(3, 0);
-            self.swapchain.Present(1, DXGI_PRESENT(0)).ok()
         }
+    }
+
+    /// Copy an identical-size mirror screen's rendered back buffer before presenting either view.
+    pub fn copy_from(&self, gpu: &Gpu, src: &View) {
+        unsafe {
+            gpu.ctx.CopyResource(&self.back, &src.back);
+        }
+    }
+
+    /// Present the back buffer. Errors (e.g. device removed) are returned to the caller.
+    pub fn present(&self) -> Result<()> {
+        unsafe { self.swapchain.Present(1, DXGI_PRESENT(0)).ok() }
     }
 }
 

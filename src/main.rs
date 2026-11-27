@@ -351,21 +351,36 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
             };
             if !inactive && due {
                 let secs = (now - start).as_secs_f32();
-                for s in &mut screens {
-                    draw_scene(&live, s, &gpu, t, secs);
-                    if let Some(feed) = &live.feed
-                        && s.text_gen != feed_gen
-                    {
-                        let f = feed.lock().unwrap();
-                        s.text.clear_fg();
-                        scene::usage(&mut s.text, &f, PAD_COLS, s.usable_rows - PAD_ROWS);
-                        s.text_gen = Some(f.generation);
-                        s.text_dirty = true;
+                let mirror = live.cfg.layout == Layout::Mirror;
+                for i in 0..screens.len() {
+                    // In mirror layout, screens matching an earlier screen's size and usable rows
+                    // copy its back buffer instead of re-running the scene and pixel shader.
+                    let copy_of = mirror.then(|| {
+                        let (sz, rows) = (screens[i].view.size(), screens[i].usable_rows);
+                        screens[..i].iter().position(|p| p.view.size() == sz && p.usable_rows == rows)
+                    }).flatten();
+                    if let Some(src) = copy_of {
+                        screens[i].view.copy_from(&gpu, &screens[src].view);
+                    } else {
+                        let s = &mut screens[i];
+                        draw_scene(&live, s, &gpu, t, secs);
+                        if let Some(feed) = &live.feed
+                            && s.text_gen != feed_gen
+                        {
+                            let f = feed.lock().unwrap();
+                            s.text.clear_fg();
+                            scene::usage(&mut s.text, &f, PAD_COLS, s.usable_rows - PAD_ROWS);
+                            s.text_gen = Some(f.generation);
+                            s.text_dirty = true;
+                        }
+                        s.view.render(&gpu, &mut s.cells, &s.text, s.text_dirty);
+                        s.text_dirty = false;
                     }
-                    if let Err(e) = s.view.draw(&gpu, &mut s.cells, &s.text, s.text_dirty) {
+                }
+                for s in &screens {
+                    if let Err(e) = s.view.present() {
                         break 'main Err(e);
                     }
-                    s.text_dirty = false;
                 }
                 if trim_ws {
                     // Startup (driver init, shader compile) and Apply touch far more pages than the
