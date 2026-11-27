@@ -5,6 +5,7 @@
 // Release builds have no console window; debug builds keep one for logging.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod data;
 mod render;
 mod scene;
@@ -25,6 +26,7 @@ use windows::core::*;
 
 const FONT_PX: i32 = 24; // glyph height at 96 DPI, scaled by the system DPI
 const FG: Rgb = [64, 217, 89]; // clock text
+const ANIM_FG: Rgb = [200, 200, 200]; // animation text without its own colour
 const BG: Rgb = [0, 0, 0]; // default; override with --bg RRGGBB
 /// Frame rate of animated scenes; override with --fps N (1..=MAX_FPS).
 const ANIM_FPS: u32 = 15;
@@ -67,6 +69,8 @@ enum Scene {
     Clock,
     /// Spinning shaded sphere; redraws at the animation frame rate.
     Sphere,
+    /// Frame-file animation from `--anim`.
+    Anim,
 }
 
 /// Everything set from the command line.
@@ -77,10 +81,25 @@ struct Opts {
     fps: u32,
     /// `--data URL`: JSON endpoint for the usage overlay.
     data: Option<String>,
+    /// `--anim PATH`: frames loaded at startup.
+    anim: Option<anim::Anim>,
 }
 
 fn parse_opts(args: &[String]) -> std::result::Result<Opts, String> {
-    Ok(Opts { layout: parse_layout(args)?, scene: parse_scene(args)?, bg: parse_bg(args)?, fps: parse_fps(args)?, data: parse_data(args)? })
+    let anim = parse_anim(args)?;
+    let scene = if anim.is_some() { Scene::Anim } else { parse_scene(args)? };
+    Ok(Opts { layout: parse_layout(args)?, scene, bg: parse_bg(args)?, fps: parse_fps(args)?, data: parse_data(args)?, anim })
+}
+
+fn parse_anim(args: &[String]) -> std::result::Result<Option<anim::Anim>, String> {
+    let Some(i) = args.iter().position(|a| a == "--anim") else { return Ok(None) };
+    if args.iter().any(|a| a == "--scene") {
+        return Err("use either --scene or --anim, not both".into());
+    }
+    let path = args.get(i + 1).ok_or("--anim needs a folder of .txt frames or a text file")?;
+    let a = anim::Anim::load(std::path::Path::new(path))?;
+    log!("anim: {} frame(s) from {path}", a.len());
+    Ok(Some(a))
 }
 
 fn parse_data(args: &[String]) -> std::result::Result<Option<String>, String> {
@@ -194,7 +213,13 @@ struct Screen {
 }
 
 unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
-    let Opts { layout, scene, bg, fps, data } = opts;
+    let Opts { layout, scene, bg, fps, data, anim } = opts;
+    // Animated scenes redraw at `fps`; the rest once a second (for the clock and the overlay).
+    let animated = match scene {
+        Scene::Clock => false,
+        Scene::Sphere => true,
+        Scene::Anim => anim.as_ref().is_some_and(|a| a.len() > 1),
+    };
     unsafe {
         // In preview, positions are plain screen coordinates (the desktop window's client area).
         let (parent, insert_after) =
@@ -243,10 +268,7 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
 
             let t = GetLocalTime();
             let now = Instant::now();
-            let due = match scene {
-                Scene::Clock => t.wSecond != last_sec,
-                Scene::Sphere => now >= next_frame,
-            };
+            let due = if animated { now >= next_frame } else { t.wSecond != last_sec };
             if !paused && due {
                 // Rebuild the windows whenever the monitor layout changes (and on the first tick).
                 let new_rects = match target_rects(parent, layout) {
@@ -269,6 +291,11 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
                     match scene {
                         Scene::Clock => scene::clock(&mut s.cells, (t.wHour, t.wMinute, t.wSecond), FG, bg),
                         Scene::Sphere => scene::sphere(&mut s.cells, gpu.cell, secs, bg),
+                        Scene::Anim => {
+                            if let Some(a) = &anim {
+                                a.draw(&mut s.cells, secs, fps, ANIM_FG, bg);
+                            }
+                        }
                     }
                     if let Some(feed) = &feed {
                         scene::usage(&mut s.cells, &feed.lock().unwrap(), PAD_COLS, s.usable_rows - PAD_ROWS);
@@ -292,9 +319,10 @@ unsafe fn run(quit: HANDLE, opts: Opts) -> Result<()> {
             let wait = if paused {
                 Duration::from_millis(PAUSE_POLL_MS)
             } else {
-                match scene {
-                    Scene::Clock => Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64),
-                    Scene::Sphere => next_frame.saturating_duration_since(Instant::now()),
+                if animated {
+                    next_frame.saturating_duration_since(Instant::now())
+                } else {
+                    Duration::from_millis(1001 - GetLocalTime().wMilliseconds as u64)
                 }
             };
             let due_time = -((wait.as_nanos() / 100) as i64); // negative = relative, in 100 ns units

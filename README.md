@@ -1,6 +1,6 @@
 # asciiwallpaper
 
-A tiny native Windows live wallpaper: ASCII scenes (a big-digit clock, a spinning sphere) rendered with
+A tiny native Windows live wallpaper: ASCII scenes (a big-digit clock, a spinning sphere, frame-file animations) rendered with
 Direct3D 11 behind the desktop icons. Written in Rust with only the `windows` crate. The
 aim is to use far less than browser-based wallpapers: it redraws once a second, sleeps in
 between, and pauses while a fullscreen app is in front.
@@ -36,6 +36,34 @@ roughly with it. It has no effect on the clock, which always redraws once a seco
 
 Tuning constants (sphere size, light direction, spin speed, glow) are at the top of the
 sphere section in `src/scene.rs`.
+
+### Animations
+
+`--anim PATH` plays a frame-file animation at `--fps` (default 15), looping and centred.
+`PATH` is either:
+
+- a folder of `.txt` files, one frame each, played in file-name order (`0001.txt`, `0002.txt`, ...), or
+- one text file with frames separated by lines reading exactly `---frame---`.
+
+Frames are plain text. Printable ASCII is drawn as is, tabs expand to 8 columns, and any other
+character shows as `?`. ANSI colour codes set per-character colours: 24-bit
+(`ESC[38;2;R;G;Bm`), 256-colour (`ESC[38;5;Nm`), the 16 basic colours, backgrounds (`48`/`4x`)
+and reset (`ESC[0m`). Other escape sequences are ignored. Text without a colour is light
+grey on the `--bg` colour. Backgrounds blend between cells, so a coloured background block
+has soft edges. A file with a single frame is shown as a still image.
+
+`tools/video2ascii.py` turns any video, GIF or image into frame files (needs ffmpeg and
+ffprobe on PATH):
+
+```
+python tools/video2ascii.py clip.mp4 frames --cols 120 --fps 15 --color
+target\release\asciiwallpaper.exe --anim frames --fps 15
+```
+
+Options: `--cols` (width in characters), `--fps` (sampling rate; match it when playing),
+`--color` (keep source colours), `--invert` (for dark-on-light sources), `--max-frames`.
+Frames are loaded into memory at startup: at 120x34 characters each frame is about 40 KB,
+so a 10-second loop at 15 fps is around 6 MB.
 
 ### Usage overlay
 
