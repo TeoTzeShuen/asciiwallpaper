@@ -319,7 +319,7 @@ unsafe fn run(quit: HANDLE, cfg: Config) -> Result<()> {
                         && s.text_gen != feed_gen
                     {
                         let f = feed.lock().unwrap();
-                        s.text.ch.fill(b' ');
+                        s.text.clear_fg();
                         scene::usage(&mut s.text, &f, PAD_COLS, s.usable_rows - PAD_ROWS);
                         s.text_gen = Some(f.generation);
                         s.text_dirty = true;
@@ -475,6 +475,7 @@ unsafe fn sync_layout(
         if rows != s.usable_rows {
             s.usable_rows = rows;
             s.text_gen = None;
+            s.cells.bg_tag = 0; // force photo to re-clear fg outside its shifted bounds
             changed = true;
         }
     }

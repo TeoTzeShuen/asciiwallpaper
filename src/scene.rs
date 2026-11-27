@@ -160,7 +160,7 @@ pub fn sphere(c: &mut Cells, cell: (u32, u32), t: f32, bg: Rgb) {
                 *cell = rgba(bg.map(|v| (v as f32 + glow).min(255.0) as u8));
             }
         }
-        c.ch.fill(b' ');
+        c.clear_fg();
         c.bg_tag = tag;
         c.bg_dirty = true;
     }
@@ -196,10 +196,8 @@ pub fn sphere(c: &mut Cells, cell: (u32, u32), t: f32, bg: Rgb) {
             let s = r0 + (r1 - r0) * fy;
             let b = sc.lit * (0.45 + SCALE * s);
             let k = ((b * RAMP_MAX).round() as usize).min(RAMP.len() - 1);
-            let i = sc.idx as usize;
-            c.ch[i] = RAMP[k];
             let grey = (80.0 + 150.0 * b) as u8;
-            c.fg[i] = rgba([grey; 3]);
+            c.fg[sc.idx as usize] = [grey, grey, grey, RAMP[k]];
         }
     });
 }

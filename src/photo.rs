@@ -82,10 +82,10 @@ impl Photo {
         let tag = 2 << 32 | u64::from(bg[0]) << 16 | u64::from(bg[1]) << 8 | u64::from(bg[2]);
         if c.bg_tag != tag {
             c.bg.fill(rgba(bg));
+            c.clear_fg();
             c.bg_tag = tag;
             c.bg_dirty = true;
         }
-        c.ch.fill(b' ');
 
         let (cw, ch) = (cell.0 as f32, cell.1 as f32);
         let view_h = c.rows as f32 * ch;
@@ -120,14 +120,16 @@ impl Photo {
         let write_cell = |c: &mut Cells, i: usize, [r, g, b]: [f32; 3]| {
             let lum = 0.3 * r + 0.59 * g + 0.11 * b;
             if lum < BLACK {
+                c.fg[i] = [0, 0, 0, b' '];
                 return;
             }
             let k = ((lum - BLACK) / (WHITE - BLACK)).clamp(0.0, 1.0).powf(0.7);
-            c.ch[i] = RAMP[((k * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1)];
+            let ch = RAMP[((k * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1)];
             // Small glyphs show little ink, so colours are pushed towards full brightness
             // (keeping the hue) and the character density carries the shading.
             let gain = (0.45 + 0.55 * k) / r.max(g).max(b).max(0.2);
-            c.fg[i] = rgba([r, g, b].map(|v| (v * gain * 255.0).min(255.0) as u8));
+            let [cr, cg, cb] = [r, g, b].map(|v| (v * gain * 255.0).min(255.0) as u8);
+            c.fg[i] = [cr, cg, cb, ch];
         };
 
         if look.wind == 0.0 {

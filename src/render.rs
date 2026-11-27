@@ -1,12 +1,13 @@
 //! Direct3D 11 character-grid renderer.
 //!
 //! One R8 glyph atlas (16x8 slots, ASCII 0..127) rasterised once with GDI at the full font
-//! size, with mipmaps, and per view three small grid textures: glyph (R8_UINT), text colour
-//! and background colour (RGBA8). One fullscreen triangle whose pixel shader maps
-//! pixel -> cell -> glyph -> atlas. Glyph scaling draws the full-size atlas into smaller cells:
-//! the mip level matching the scale gives clean, evenly weighted small glyphs. Atlas slots are
-//! padded to powers of two so mip levels don't blend neighbouring glyphs. The background is
-//! sampled bilinearly, so per-cell background colours blend into smooth gradients.
+//! size, with mipmaps, and per view three small RGBA8 grid textures: scene foreground (RGB colour
+//! with the ASCII glyph packed into alpha), scene background, and the text layer (same RGBA+glyph
+//! packing). One fullscreen triangle whose pixel shader maps pixel -> cell -> glyph -> atlas.
+//! Glyph scaling draws the full-size atlas into smaller cells: the mip level matching the scale
+//! gives clean, evenly weighted small glyphs. Atlas slots are padded to powers of two so mip
+//! levels don't blend neighbouring glyphs. The background is sampled bilinearly, so per-cell
+//! background colours blend into smooth gradients.
 //! No vertex/index/constant buffers.
 
 use std::ffi::c_void;
@@ -20,12 +21,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
 
 const SHADER: &str = r#"
-Texture2D<uint>   grid  : register(t0);
+Texture2D<float4> fgtex : register(t0);
 Texture2D<float>  atlas : register(t1);
-Texture2D<float4> fgtex : register(t2);
-Texture2D<float4> bgtex : register(t3);
-Texture2D<uint>   tgrid : register(t4);
-Texture2D<float4> tfg   : register(t5);
+Texture2D<float4> bgtex : register(t2);
+Texture2D<float4> tfg   : register(t3);
 SamplerState      lin   : register(s0);
 
 // Coverage of glyph `g` at pixel `p` in a grid of `cell`-sized cells: the position inside the
@@ -45,15 +44,20 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     uint2 p = uint2(pos.xy);
     uint2 c = p / CELL;
     uint w, h;
-    grid.GetDimensions(w, h);
-    float3 bg = bgtex.SampleLevel(lin, pos.xy / float2(uint2(w, h) * CELL), 0).rgb;
-    float3 col = lerp(bg, fgtex.Load(int3(c, 0)).rgb, glyph(grid.Load(int3(c, 0)), p, CELL, LOD));
+    fgtex.GetDimensions(w, h);
+    float3 col = bgtex.SampleLevel(lin, pos.xy / float2(uint2(w, h) * CELL), 0).rgb;
+    float4 cell = fgtex.Load(int3(c, 0));
+    uint g = uint(cell.a * 255.0 + 0.5);
+    if (g > 32) {
+        col = lerp(col, cell.rgb, glyph(g, p, CELL, LOD));
+    }
 
     // Text layer on top, in its own cell size; blank cells leave the scene untouched.
     uint2 tc = p / TCELL;
-    uint tg = tgrid.Load(int3(tc, 0));
+    float4 tcell = tfg.Load(int3(tc, 0));
+    uint tg = uint(tcell.a * 255.0 + 0.5);
     if (tg > 32) {
-        col = lerp(col, tfg.Load(int3(tc, 0)).rgb, glyph(tg, p, TCELL, TLOD));
+        col = lerp(col, tcell.rgb, glyph(tg, p, TCELL, TLOD));
     }
     return float4(col, 1);
 }
@@ -61,12 +65,11 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 
 pub type Rgb = [u8; 3];
 
-/// CPU-side grid: glyph (ASCII byte), text colour and background colour for every cell.
+/// CPU-side grid: text colour + glyph (`[r, g, b, ch]`) and background colour for every cell.
 pub struct Cells {
     pub cols: u32,
     pub rows: u32,
-    pub ch: Vec<u8>,
-    /// RGBA, alpha unused (the texture format wants 4 bytes).
+    /// `[r, g, b, glyph]`: ASCII byte packed in the unused alpha channel.
     pub fg: Vec<[u8; 4]>,
     pub bg: Vec<[u8; 4]>,
     /// Set whenever `bg` changes; the background texture is only uploaded when it is set.
@@ -79,12 +82,11 @@ pub struct Cells {
 impl Cells {
     pub fn new(cols: u32, rows: u32) -> Self {
         let n = (cols * rows) as usize;
-        Cells { cols, rows, ch: vec![b' '; n], fg: vec![[0; 4]; n], bg: vec![[0; 4]; n], bg_dirty: true, bg_tag: 0 }
+        Cells { cols, rows, fg: vec![[0, 0, 0, b' ']; n], bg: vec![[0; 4]; n], bg_dirty: true, bg_tag: 0 }
     }
 
     pub fn fill(&mut self, ch: u8, fg: Rgb, bg: Rgb) {
-        self.ch.fill(ch);
-        self.fg.fill(rgba(fg));
+        self.fg.fill(cell(fg, ch));
         // Tag matches Photo::draw's solid-background tag, so unchanged backgrounds skip upload.
         let tag = 2 << 32 | u64::from(bg[0]) << 16 | u64::from(bg[1]) << 8 | u64::from(bg[2]);
         if self.bg_tag != tag {
@@ -94,14 +96,22 @@ impl Cells {
         }
     }
 
+    /// Clear all cells to blank spaces without touching the background.
+    pub fn clear_fg(&mut self) {
+        self.fg.fill([0, 0, 0, b' ']);
+    }
+
     /// Set one cell's glyph and text colour; out-of-range positions are ignored.
     pub fn put(&mut self, x: i32, y: i32, ch: u8, fg: Rgb) {
         if (0..self.cols as i32).contains(&x) && (0..self.rows as i32).contains(&y) {
             let i = (y as u32 * self.cols + x as u32) as usize;
-            self.ch[i] = ch;
-            self.fg[i] = rgba(fg);
+            self.fg[i] = cell(fg, ch);
         }
     }
+}
+
+pub fn cell([r, g, b]: Rgb, ch: u8) -> [u8; 4] {
+    [r, g, b, ch]
 }
 
 pub fn rgba([r, g, b]: Rgb) -> [u8; 4] {
@@ -124,9 +134,8 @@ pub struct Gpu {
 pub struct View {
     swapchain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
-    /// Scene glyph, text colour and background colour textures, then the text layer's glyph
-    /// and colour textures, with their views.
-    tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 5],
+    /// Scene foreground (RGB+glyph), scene background, and text-layer foreground (RGB+glyph) textures.
+    tex: [(ID3D11Texture2D, Option<ID3D11ShaderResourceView>); 3],
     width: u32,
     height: u32,
     /// Scene grid size in cells (covers the whole window).
@@ -263,10 +272,8 @@ impl View {
             let (cols, rows) = (width.div_ceil(gpu.cell.0), height.div_ceil(gpu.cell.1));
             let (text_cols, text_rows) = (width.div_ceil(gpu.text_cell.0), height.div_ceil(gpu.text_cell.1));
             let tex = [
-                grid_texture(gpu, cols, rows, DXGI_FORMAT_R8_UINT)?,
                 grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
                 grid_texture(gpu, cols, rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
-                grid_texture(gpu, text_cols, text_rows, DXGI_FORMAT_R8_UINT)?,
                 grid_texture(gpu, text_cols, text_rows, DXGI_FORMAT_R8G8B8A8_UNORM)?,
             ];
 
@@ -275,17 +282,15 @@ impl View {
     }
 
     /// Upload the scene grid (`cols` x `rows`) and, when `text_dirty` is set, the text layer
-    /// (`text_cols` x `text_rows`; only its glyphs and text colours are used), draw, Present.
+    /// (`text_cols` x `text_rows`; only its foreground/glyph texture is used), draw, Present.
     /// Errors (e.g. device removed) are returned to the caller.
     pub fn draw(&self, gpu: &Gpu, cells: &mut Cells, text: &Cells, text_dirty: bool) -> Result<()> {
         unsafe {
             let ctx = &gpu.ctx;
-            let [(ch, ch_srv), (fg, fg_srv), (bg, bg_srv), (tch, tch_srv), (tfg, tfg_srv)] = &self.tex;
+            let [(fg, fg_srv), (bg, bg_srv), (tfg, tfg_srv)] = &self.tex;
             if text_dirty {
-                ctx.UpdateSubresource(tch, 0, None, text.ch.as_ptr() as *const c_void, self.text_cols, 0);
                 ctx.UpdateSubresource(tfg, 0, None, text.fg.as_ptr() as *const c_void, self.text_cols * 4, 0);
             }
-            ctx.UpdateSubresource(ch, 0, None, cells.ch.as_ptr() as *const c_void, self.cols, 0);
             ctx.UpdateSubresource(fg, 0, None, cells.fg.as_ptr() as *const c_void, self.cols * 4, 0);
             if cells.bg_dirty {
                 ctx.UpdateSubresource(bg, 0, None, cells.bg.as_ptr() as *const c_void, self.cols * 4, 0);
@@ -293,7 +298,7 @@ impl View {
             }
             ctx.PSSetShaderResources(
                 0,
-                Some(&[ch_srv.clone(), gpu.atlas.clone(), fg_srv.clone(), bg_srv.clone(), tch_srv.clone(), tfg_srv.clone()]),
+                Some(&[fg_srv.clone(), gpu.atlas.clone(), bg_srv.clone(), tfg_srv.clone()]),
             );
             // Flip-model Present unbinds the render target, so bind it every frame.
             ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);

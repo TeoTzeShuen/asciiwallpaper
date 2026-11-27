@@ -3,7 +3,7 @@
 //! Source is either a folder of `.txt` files (one frame each, played in file-name order) or
 //! one text file with frames separated by lines reading exactly `---frame---`.
 
-use crate::render::{Cells, Rgb, rgba};
+use crate::render::{Cells, Rgb, cell, rgba};
 use std::path::Path;
 
 /// Separator line between frames in a single-file animation.
@@ -76,15 +76,14 @@ impl Anim {
         let x0 = (c.cols as i32 - self.width as i32) / 2;
         let y0 = (c.rows as i32 - self.height as i32) / 2;
         for (dy, line) in frame.lines.iter().enumerate() {
-            for (dx, cell) in line.iter().enumerate() {
+            for (dx, cell_data) in line.iter().enumerate() {
                 let (x, y) = (x0 + dx as i32, y0 + dy as i32);
                 if x < 0 || y < 0 || x >= c.cols as i32 || y >= c.rows as i32 {
                     continue;
                 }
                 let i = (y as u32 * c.cols + x as u32) as usize;
-                c.ch[i] = cell.ch;
-                c.fg[i] = rgba(cell.fg.unwrap_or(fg));
-                if let Some(b) = cell.bg {
+                c.fg[i] = cell(cell_data.fg.unwrap_or(fg), cell_data.ch);
+                if let Some(b) = cell_data.bg {
                     let rgba_b = rgba(b);
                     if c.bg[i] != rgba_b {
                         c.bg[i] = rgba_b;
